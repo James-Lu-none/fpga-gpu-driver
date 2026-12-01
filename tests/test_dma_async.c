@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include "../include/uapi/fpgagpu_ioctl.h"
@@ -187,8 +188,43 @@ out:
     return failed;
 }
 
+static int copyout_test(void)
+{
+    int fd = -1, failed = 1, status;
+    void *buffer = NULL;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    struct fpgagpu_dma_wait *readonly = MAP_FAILED;
+    REQUIRE(!posix_memalign(&buffer, 4096, BYTES));
+    memset(buffer, 0x37, BYTES);
+    fd = open(DEVICE, O_RDWR);
+    REQUIRE(fd >= 0);
+    struct fpgagpu_dma_submit invalid = {
+        .transfer = {.direction = 0, .size = BYTES, .ddr3_addr = ADDRESS,
+                     .host_vaddr = (uintptr_t)buffer},
+        .request_id = 77, .flags = 1,
+    };
+    REQUIRE(ioctl(fd, FPGAGPU_IOC_DMA_SUBMIT, &invalid) == -1 && errno == EINVAL);
+    REQUIRE(!submit(fd, 77, 0, ADDRESS, buffer, BYTES));
+    REQUIRE(wait_result(fd, 77, 30001, &status) == -EINVAL);
+    readonly = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(readonly != MAP_FAILED);
+    *readonly = (struct fpgagpu_dma_wait){.request_id = 77, .timeout_ms = 30000};
+    REQUIRE(!mprotect(readonly, page, PROT_READ));
+    REQUIRE(ioctl(fd, FPGAGPU_IOC_DMA_WAIT, readonly) == -1 && errno == EFAULT);
+    REQUIRE(!wait_result(fd, 77, 30000, &status) && !status);
+    REQUIRE(wait_result(fd, 77, 0, &status) == -ENOENT);
+    REQUIRE(!check_idle());
+    puts("PASS: WAIT copy-out failure preserves the result for retry");
+    failed = 0;
+out:
+    if (fd >= 0) close(fd);
+    if (readonly != MAP_FAILED) munmap(readonly, page);
+    free(buffer);
+    return failed;
+}
+
 int main(void)
 {
     atexit(reset_drop);
-    return batch_test() || recovery_test();
+    return batch_test() || recovery_test() || copyout_test();
 }
