@@ -148,6 +148,7 @@ extern struct class *g_fpgagpu_class;
 #define g_fpgagpu_class g_fpgagpu_class
 
 long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+int fpgagpu_dma_transfer(struct fpgagpu_dev *dev, const struct fpgagpu_dma_param *dma_param);
 int fpgagpu_mmap(struct file *file, struct vm_area_struct *vma);
 void fpgagpu_hw_work_func(struct work_struct *work);
 irqreturn_t fpgagpu_irq_handler(int irq, void *dev_id);
