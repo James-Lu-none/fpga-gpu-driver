@@ -119,6 +119,7 @@ static void request_release(struct fpgagpu_dma_request *req)
 static int request_prepare(struct fpgagpu_dev *dev,
 			   const struct fpgagpu_dma_config *cfg,
 			   const struct fpgagpu_dma_param *param,
+			   bool longterm,
 			   struct fpgagpu_dma_request **result)
 {
 	struct fpgagpu_dma_request *req;
@@ -153,7 +154,8 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	 * The API returns a page count (possibly partial), or a negative errno.
 	 */
 	pinned = pin_user_pages_fast((unsigned long)param->host_vaddr & PAGE_MASK,
-				    nr_pages, cfg->gup_flags, req->pages);
+				    nr_pages, cfg->gup_flags |
+				    (longterm ? FOLL_LONGTERM : 0), req->pages);
 	if (pinned < 0) {
 		ret = pinned;
 		goto out_release;
@@ -432,12 +434,12 @@ static int request_run(struct fpgagpu_dev *dev,
 	return ret;
 }
 
-/* io_sem is held by the ioctl dispatcher throughout this operation. */
-int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
-			 const struct fpgagpu_dma_param *param)
+/* Must run in the submitting process, where host_vaddr belongs to current->mm. */
+int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
+			const struct fpgagpu_dma_param *param, bool longterm,
+			struct fpgagpu_dma_request **result)
 {
 	const struct fpgagpu_dma_config *cfg;
-	struct fpgagpu_dma_engine *engine;
 	struct fpgagpu_dma_request *req;
 	int ret;
 
@@ -450,12 +452,21 @@ int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
 	cfg = select_channel(param->direction);
 	if (!cfg)
 		return -EINVAL;
-	engine = &dev->dma[cfg->index];
-
-	ret = request_prepare(dev, cfg, param, &req);
+	ret = request_prepare(dev, cfg, param, longterm, &req);
 	if (ret)
 		return ret;
 	build_descriptors(req, param->ddr3_addr);
+	*result = req;
+	return 0;
+}
+
+/* io_sem read side protects BARs; both synchronous callers and workers use this. */
+int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req)
+{
+	const struct fpgagpu_dma_config *cfg =
+		&dma_configs[req->direction == DMA_FROM_DEVICE];
+	struct fpgagpu_dma_engine *engine = &dev->dma[cfg->index];
+	int ret;
 
 	/*
 	 * Same engine serializes; independent engines may execute concurrently.
@@ -464,17 +475,31 @@ int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
 	 */
 	if (mutex_lock_interruptible(&engine->lock)) {
 		/* Restart is safe here because this request has not started hardware yet. */
-		ret = -ERESTARTSYS;
-		goto out_release;
+		return -ERESTARTSYS;
 	}
 	ret = request_run(dev, cfg, req);
 	mutex_unlock(&engine->lock);
+	return ret;
+}
 
+void fpgagpu_dma_release(struct fpgagpu_dma_request *req)
+{
 	/* A faulted engine owns its still-active request; never free it here. */
-	if (req->active)
+	if (!req->active)
+		request_release(req);
+}
+
+/* Existing ioctl stays synchronous; sharing helpers does not change its ABI. */
+int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
+			 const struct fpgagpu_dma_param *param)
+{
+	struct fpgagpu_dma_request *req;
+	int ret = fpgagpu_dma_prepare(dev, param, false, &req);
+
+	if (ret)
 		return ret;
-out_release:
-	request_release(req);
+	ret = fpgagpu_dma_execute(dev, req);
+	fpgagpu_dma_release(req);
 	return ret;
 }
 
