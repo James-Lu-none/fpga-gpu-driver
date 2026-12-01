@@ -221,3 +221,59 @@ out_free:
 	job_put(job);
 	return ret;
 }
+
+/* No BAR access: WAIT must not hold io_sem while a removal drains workers. */
+int fpgagpu_dma_wait(struct fpgagpu_context *ctx, void __user *arg)
+{
+	struct fpgagpu_dev *dev = ctx->dev;
+	struct fpgagpu_dma_wait result;
+	struct fpgagpu_dma_job *job;
+	long waited;
+	int ret = 0;
+
+	if (copy_from_user(&result, arg, sizeof(result)))
+		return -EFAULT;
+	if (!result.request_id || result.timeout_ms > 30000)
+		return -EINVAL;
+	if (mutex_lock_interruptible(&dev->dma_queue_lock))
+		return -ERESTARTSYS;
+	job = find_job(ctx, result.request_id);
+	if (job)
+		refcount_inc(&job->refs);
+	mutex_unlock(&dev->dma_queue_lock);
+	if (!job)
+		return -ENOENT;
+
+	waited = wait_for_completion_interruptible_timeout(&job->done,
+					msecs_to_jiffies(result.timeout_ms));
+	if (waited <= 0) {
+		ret = waited < 0 ? waited : (result.timeout_ms ? -ETIMEDOUT : -EAGAIN);
+		goto out_put;
+	}
+	mutex_lock(&dev->dma_queue_lock);
+	if (list_empty(&job->context_node))
+		ret = -ENOENT;
+	else if (job->reaping)
+		ret = -EBUSY;
+	else
+		job->reaping = true;
+	mutex_unlock(&dev->dma_queue_lock);
+	if (ret)
+		goto out_put;
+
+	/* Reserve one reaper, but never hold the shared metadata lock during usercopy. */
+	result.status = job->status;
+	if (copy_to_user(arg, &result, sizeof(result)))
+		ret = -EFAULT;
+	mutex_lock(&dev->dma_queue_lock);
+	if (ret)
+		job->reaping = false; /* Keep the result available for a valid retry. */
+	else
+		job_retire(job);
+	mutex_unlock(&dev->dma_queue_lock);
+	if (!ret)
+		job_put(job); /* context/result ownership */
+out_put:
+	job_put(job); /* this WAIT's temporary ownership */
+	return ret;
+}
