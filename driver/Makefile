@@ -1,5 +1,6 @@
 obj-m += fpgagpu_driver.o
-fpgagpu_driver-objs := fpgagpu_main.o fpgagpu_ioctl.o fpgagpu_mmap.o fpgagpu_sched.o
+fpgagpu_driver-objs := fpgagpu_main.o fpgagpu_ioctl.o fpgagpu_dma.o \
+                      fpgagpu_mmap.o fpgagpu_sched.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)

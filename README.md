@@ -17,15 +17,49 @@ does not publish capacity is also rejected; rebuild and reload it first.
 - DMA preserves the Host buffer page offset and exact transfer length. Partial page pinning fails before hardware starts.
 - `test_dma` verifies short and cross-page transfers with Host and VRAM guards. Branch divergence checks input and output sentinel readback before dispatch.
 
+## Interrupt-driven DMA
+
+One MSI vector carries H2C channel 0, C2H channel 0 and firmware user IRQ 0.
+Probe explicitly configures source enables and vector routing. The ISR snapshots
+and acknowledges DMA status and notifies the matching request; firmware ring
+waiters are also woken so coalesced events are not lost.
+
+Each ioctl owns its pinned pages, SG table, DMA mapping and coherent descriptors.
+The two physical channels have independent mutexes. Preparation happens outside
+those mutexes; a channel stays owned from submission through IRQ retirement and
+confirmed stop. IRQ handlers use a separate spinlock, never the sleeping mutex.
+Normal completion uses an interruptible completion wait with a 5-second deadline.
+There is no polling fallback that turns a missing IRQ into success.
+
+Both success and cancellation request stop and validate busy=0 with a bounded
+100-ms sleeping poll, then synchronize the IRQ before releasing resources.
+The stop/drain check is separate from normal completion waiting. If drain cannot
+be established, the request is quarantined and that channel rejects later DMA.
+Unbind retries stop; resources that remain accessible to hardware are retained,
+including their PCI device reference, until host recovery. An error does not
+authorize reuse of the affected buffer while the engine remains active.
+
+Open files hold device references. Unbind removes the node and waits for active
+ioctls before releasing IRQs/BAR mappings; retained fds subsequently return ENODEV.
+The old unallocated coherent mmap path is unsupported.
+
+`/sys/class/fpgagpu_class/fpgagpu0/dma_stats` records IRQs, completed requests,
+timeouts, errors, drain failures, faulted channels and live request allocations.
+On the dedicated HIL host, `sudo ./tests/test_dma_irq` checks both directions,
+one-shot dropped wakeup recovery, signal cancellation and shared-fd DMA/firmware
+traffic. The root-only `irq_drop_mask` module parameter is a test hook, cleared
+when its selected channel's next successful completion notification is dropped.
+`sudo ./tests/test_dma_unbind` verifies retained-fd revocation and rebind/readback.
+These tests are run by the parent repository's hardware workflow.
+
 ## Concurrent DMA regression (destructive HIL test)
 
 The existing range test issues synchronous ioctls from one process.
 `test_dma` now runs the concurrent regression as Phase 3 after the serial
-DMA and ring-buffer checks succeed. It is a regression for the known
-device-global DMA state race, not a driver fix.
+DMA and ring-buffer checks succeed. It targets the historical device-global
+DMA state race and verifies the per-request implementation under contention.
 
-WARNING: the current driver can corrupt host memory, hang or crash under
-concurrent DMA. Run only on a dedicated idle HIL host with recovery
+Run only on a dedicated idle HIL host with recovery
 available, no other GPU users, and no valuable data in the test VRAM.
 Never run on production systems. The normal HIL run must have external
 recovery available. A failure or crash is a test failure, not a pass.
@@ -45,8 +79,7 @@ The standalone binary still supports focused tests:
 
     sudo ./tests/test_dma_concurrent --run --mode h2c --rounds 1
 
-After a driver fix, or on a disposable test host if the risk is accepted,
-the complete suite is:
+For a longer regression on the dedicated test host, the complete suite is:
 
     sudo ./tests/test_dma_concurrent --run --mode all --rounds 8
 
