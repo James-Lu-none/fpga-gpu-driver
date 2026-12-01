@@ -32,7 +32,8 @@ struct gate {
 struct job {
     struct gate *gate;
     int fd, error;
-    unsigned direction, iterations;
+    unsigned direction, iterations, depth;
+    bool asynchronous;
     uint64_t address, start, end;
     size_t bytes;
     uint8_t *buffer, *verify;
@@ -100,6 +101,44 @@ static int dma(struct job *job, unsigned direction, void *buffer)
     return ioctl(job->fd, FPGAGPU_IOC_DMA_TRANSFER, &p) < 0 ? -errno : 0;
 }
 
+static int submit_dma(struct job *job, uint64_t id, void *buffer)
+{
+    struct fpgagpu_dma_submit input = {
+        .transfer = {.direction = job->direction, .size = (uint32_t)job->bytes,
+                     .ddr3_addr = job->address, .host_vaddr = (uintptr_t)buffer},
+        .request_id = id,
+    };
+    return ioctl(job->fd, FPGAGPU_IOC_DMA_SUBMIT, &input) < 0 ? -errno : 0;
+}
+
+static int reap_dma(struct job *job, uint64_t id)
+{
+    struct fpgagpu_dma_wait result = {.request_id = id, .timeout_ms = 30000};
+    return ioctl(job->fd, FPGAGPU_IOC_DMA_WAIT, &result) < 0 ? -errno : result.status;
+}
+
+static void async_loop(struct job *job)
+{
+    uint64_t submitted[FPGAGPU_DMA_ASYNC_MAX_REQUESTS];
+    unsigned next = 0, finished = 0;
+
+    while (finished < job->iterations) {
+        while (next < job->iterations && next - finished < job->depth) {
+            unsigned slot = next % job->depth;
+            submitted[slot] = now_ns(CLOCK_MONOTONIC);
+            job->error = submit_dma(job, next + 1, job->buffer + slot * job->bytes);
+            if (job->error) return;
+            ++next;
+        }
+        unsigned slot = finished % job->depth;
+        job->error = reap_dma(job, finished + 1);
+        if (job->error) return;
+        /* Observed submit-to-reap latency includes queueing and result collection. */
+        job->latency[finished] = now_ns(CLOCK_MONOTONIC) - submitted[slot];
+        ++finished;
+    }
+}
+
 static uint8_t pattern(unsigned worker, size_t offset)
 {
     return (uint8_t)((offset * 31u) ^ (offset >> 8) ^ (offset >> 16) ^
@@ -139,11 +178,15 @@ static void *worker(void *opaque)
 
     /* Time the complete synchronous ioctl, including pin/map, locks and drain. */
     job->start = now_ns(CLOCK_MONOTONIC);
-    for (unsigned i = 0; i < job->iterations; ++i) {
-        uint64_t start = now_ns(CLOCK_MONOTONIC);
-        job->error = dma(job, job->direction, job->buffer);
-        job->latency[i] = now_ns(CLOCK_MONOTONIC) - start;
-        if (job->error) break;
+    if (job->asynchronous) {
+        async_loop(job);
+    } else {
+        for (unsigned i = 0; i < job->iterations; ++i) {
+            uint64_t start = now_ns(CLOCK_MONOTONIC);
+            job->error = dma(job, job->direction, job->buffer);
+            job->latency[i] = now_ns(CLOCK_MONOTONIC) - start;
+            if (job->error) break;
+        }
     }
     job->end = now_ns(CLOCK_MONOTONIC);
     return NULL;
