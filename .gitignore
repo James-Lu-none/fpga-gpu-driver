@@ -44,6 +44,7 @@ test_mmap
 test_interrupt
 test_dma
 test_dma_irq
+test_dma_async
 test_dma_unbind
 test_compute
 test_opencl_vector_add

@@ -5,7 +5,7 @@ TEST_COMMON = raw_data.c
 TEST_COMMON_HEADERS = raw_data.h
 CL_LDFLAGS = -L../umd -lfpgagpu_opencl -Wl,-rpath,../umd -pthread
 
-TESTS = test_ioctl test_dma test_dma_irq test_dma_unbind test_dma_concurrent test_opencl_buffer_copy test_opencl_vector_add test_opencl_matmul test_opencl_matmul_occupancy test_opencl_branch_divergence
+TESTS = test_ioctl test_dma test_dma_irq test_dma_async test_dma_unbind test_dma_concurrent test_opencl_buffer_copy test_opencl_vector_add test_opencl_matmul test_opencl_matmul_occupancy test_opencl_branch_divergence
 BENCHMARKS = benchmark_dma
 
 all: $(TESTS) $(BENCHMARKS)
@@ -18,6 +18,9 @@ test_ioctl: test_ioctl.c
 
 test_dma_irq: test_dma_irq.c ../include/uapi/fpgagpu_ioctl.h
 	$(CC) $(CFLAGS) $< -o $@ -pthread
+
+test_dma_async: test_dma_async.c ../include/uapi/fpgagpu_ioctl.h
+	$(CC) $(CFLAGS) -Wextra -Werror $< -o $@ -pthread
 
 test_dma_unbind: test_dma_unbind.c ../include/uapi/fpgagpu_ioctl.h
 	$(CC) $(CFLAGS) $< -o $@ -pthread

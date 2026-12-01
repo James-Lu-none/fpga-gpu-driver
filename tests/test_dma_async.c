@@ -1,0 +1,118 @@
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include "../include/uapi/fpgagpu_ioctl.h"
+
+#define DEVICE "/dev/fpgagpu0"
+#define SLOTS FPGAGPU_DMA_ASYNC_MAX_REQUESTS
+#define BYTES 65536
+#define ADDRESS 0x18000000ULL
+#define REQUIRE(condition) do { if (!(condition)) { \
+    fprintf(stderr, "FAIL: line %d: %s (errno=%d)\n", __LINE__, #condition, errno); \
+    goto out; } } while (0)
+
+_Static_assert(sizeof(struct fpgagpu_dma_submit) == 40, "stable SUBMIT ABI");
+_Static_assert(sizeof(struct fpgagpu_dma_wait) == 16, "stable WAIT ABI");
+
+static int submit(int fd, uint64_t id, unsigned direction, uint64_t address,
+                  void *buffer, size_t bytes)
+{
+    struct fpgagpu_dma_submit input = {
+        .transfer = {.direction = direction, .size = (uint32_t)bytes,
+                     .ddr3_addr = address, .host_vaddr = (uintptr_t)buffer},
+        .request_id = id,
+    };
+    return ioctl(fd, FPGAGPU_IOC_DMA_SUBMIT, &input) < 0 ? -errno : 0;
+}
+
+static int wait_result(int fd, uint64_t id, unsigned milliseconds, int *status)
+{
+    struct fpgagpu_dma_wait result = {.request_id = id, .timeout_ms = milliseconds};
+    if (ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &result) < 0) return -errno;
+    *status = result.status;
+    return 0;
+}
+
+static int sync_dma(int fd, unsigned direction, uint64_t address,
+                    void *buffer, size_t bytes)
+{
+    struct fpgagpu_dma_param input = {
+        .direction = direction, .size = (uint32_t)bytes,
+        .ddr3_addr = address, .host_vaddr = (uintptr_t)buffer,
+    };
+    return ioctl(fd, FPGAGPU_IOC_DMA_TRANSFER, &input) < 0 ? -errno : 0;
+}
+
+static int check_idle(void)
+{
+    FILE *file = fopen("/sys/class/fpgagpu_class/fpgagpu0/dma_stats", "r");
+    char text[2048];
+    if (!file) return -1;
+    int read = fgets(text, sizeof(text), file) != NULL;
+    fclose(file);
+    if (!read) return -1;
+    printf("STATS: %s", text);
+    const char *keys[] = {"live_requests=0", "async_jobs=0", "async_bytes=0"};
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        const char *p = strstr(text, keys[i]);
+        if (!p || (p[strlen(keys[i])] != ' ' && p[strlen(keys[i])] != '\n')) return -1;
+    }
+    return 0;
+}
+
+static int batch_test(void)
+{
+    int fd = -1, other = -1, failed = 1, status;
+    uint8_t *tx = NULL, *rx = NULL;
+    const size_t bytes = SLOTS * BYTES;
+    REQUIRE(!posix_memalign((void **)&tx, 4096, bytes));
+    REQUIRE(!posix_memalign((void **)&rx, 4096, bytes));
+    for (size_t i = 0; i < bytes; ++i) tx[i] = (uint8_t)(i * 31 ^ (i >> 16));
+    memset(rx, 0, bytes);
+    fd = open(DEVICE, O_RDWR);
+    other = open(DEVICE, O_RDWR);
+    REQUIRE(fd >= 0 && other >= 0);
+    for (unsigned direction = 0; direction < 2; ++direction) {
+        for (unsigned i = 0; i < SLOTS; ++i)
+            REQUIRE(!submit(fd, i + 1, direction, ADDRESS + i * BYTES,
+                            (direction ? rx : tx) + i * BYTES, BYTES));
+        REQUIRE(submit(fd, 1000, direction, ADDRESS, tx, BYTES) == -EAGAIN);
+        REQUIRE(submit(fd, 1, direction, ADDRESS, tx, BYTES) == -EEXIST);
+        REQUIRE(wait_result(other, 1, 0, &status) == -ENOENT);
+        /* Old synchronous callers still share the engine safely with queued work. */
+        REQUIRE(!sync_dma(other, FPGAGPU_DMA_TO_DEVICE, 0x1a000000, tx, BYTES));
+        for (unsigned i = SLOTS; i > 0; --i) {
+            REQUIRE(!wait_result(fd, i, 30000, &status) && !status);
+            REQUIRE(wait_result(fd, i, 0, &status) == -ENOENT);
+        }
+        if (!direction) REQUIRE(!sync_dma(fd, 1, ADDRESS, rx, bytes));
+        REQUIRE(!memcmp(tx, rx, bytes));
+        memset(rx, 0, bytes);
+    }
+    REQUIRE(!submit(other, 1, 0, 0x1a000000, tx, BYTES));
+    REQUIRE(!wait_result(other, 1, 30000, &status) && !status);
+    REQUIRE(submit(fd, 0, 0, ADDRESS, tx, BYTES) == -EINVAL);
+    REQUIRE(submit(fd, 77, 0, ADDRESS, (void *)(uintptr_t)1, BYTES) == -EFAULT);
+    REQUIRE(submit(fd, 77, 0, 1ULL << 30, tx, BYTES) == -EINVAL);
+    REQUIRE(!check_idle());
+    puts("PASS: queued H2C/C2H, quotas, IDs, context isolation and sync coexistence");
+    failed = 0;
+out:
+    /* Closing drains accepted work before its user buffers are freed. */
+    if (fd >= 0) close(fd);
+    if (other >= 0) close(other);
+    free(tx);
+    free(rx);
+    return failed;
+}
+
+int main(void)
+{
+    return batch_test();
+}
