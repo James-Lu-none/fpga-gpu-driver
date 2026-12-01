@@ -17,13 +17,18 @@
 #include <linux/delay.h>
 #include <linux/pci.h>
 #include <linux/scatterlist.h>
+#include <linux/build_bug.h>
+#include <linux/stddef.h>
 #include "../uapi/fpgagpu_ioctl.h"
 
 #define FPGAGPU_VRAM_TOTAL_SIZE       (1024ULL * 1024ULL * 1024ULL) // 1GB DDR3
 #define FPGAGPU_KERNEL_STAGING_OFFSET 0x00010000 // BAR0 BRAM Staging Buffer for Dynamic Kernels (16KB)
 #define FPGAGPU_RING_OFFSET           0x00018000 // Direct BAR0 BRAM Ring Buffer Offset (32KB)
 #define FPGAGPU_CP_IRQ_OFFSET         0x00020000 // Host-to-PicoRV32 command IRQ register
-#define QUEUE_SIZE                    512        // Size of task descriptor is 64 bytes, 32KB/64 = 512
+/* The 32 KiB window includes a 64-byte header and 511 64-byte commands.
+ * One command slot stays empty to distinguish a full ring from an empty one.
+ */
+#define QUEUE_SIZE                    511
 
 /*
  * XDMA Hardware Engine Control Registers (Mapped to BAR1)
@@ -70,6 +75,11 @@ struct fpgagpu_ring_buffer {
     u32 reserved[14];  /* 56 bytes padding to align cmds to 64 bytes */
     struct fpgagpu_dispatch_packet cmds[QUEUE_SIZE];
 };
+
+/* These layouts are shared with the command-processor firmware. */
+static_assert(sizeof(struct fpgagpu_dispatch_packet) == 64);
+static_assert(offsetof(struct fpgagpu_ring_buffer, cmds) == 64);
+static_assert(sizeof(struct fpgagpu_ring_buffer) == FPGAGPU_CP_IRQ_OFFSET - FPGAGPU_RING_OFFSET);
 
 #define fpgagpu_ring_buffer fpgagpu_ring_buffer
 

@@ -110,6 +110,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
     int result;
     struct fpgagpu_dev *dev;
+    u32 ring_capacity;
 
     pr_info("fpgagpu-Core: probing PCI device %04x:%04x...\n", pdev->vendor, pdev->device);
 
@@ -241,6 +242,18 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * directly into the FPGA BRAM.
      */
     dev->ring = (struct fpgagpu_ring_buffer *)(dev->csr_base + fpgagpu_RING_OFFSET);
+    /* Firmware publishes its ring capacity in header word 2 (offset 8).
+     * Check it before changing the ring or exposing the device to userspace.
+     */
+    ring_capacity = ioread32(&dev->ring->reserved[0]);
+    if (ring_capacity != QUEUE_SIZE) {
+        dev_err(&pdev->dev,
+                "firmware ring capacity %u, expected %u; load matching firmware\n",
+                ring_capacity, QUEUE_SIZE);
+        result = -EPROTO;
+        goto err_mem_pt;
+    }
+
     // Note: Do not initialize head/tail to 0 here if the firmware has already started, 
     // but since we are probing, we reset them.
     iowrite32(0, &dev->ring->head);

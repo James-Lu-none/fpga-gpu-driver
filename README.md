@@ -1,5 +1,17 @@
 # PCIe FPGA GPU Liux Driver
 
+## Command ring geometry
+
+The 32 KiB BAR0 command window (`0x18000` to `0x20000`) contains a 64-byte
+header and 511 64-byte command slots. One slot stays empty, so at most 510
+commands can be pending. Compile-time assertions check the packet size,
+header size and complete ring size against this window.
+
+Build and load the matching command-processor firmware before loading the
+driver. During probe, the driver checks the capacity published by firmware
+at ring-header offset 8 and rejects a mismatch with `EPROTO`. Firmware that
+does not publish capacity is also rejected; rebuild and reload it first.
+
 ## DMA range checks
 
 - DMA preserves the Host buffer page offset and exact transfer length. Partial page pinning fails before hardware starts.
