@@ -19,6 +19,7 @@
 #include <linux/scatterlist.h>
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
+#include <linux/rwsem.h>
 #include "../uapi/fpgagpu_ioctl.h"
 
 #define FPGAGPU_VRAM_TOTAL_SIZE       (1024ULL * 1024ULL * 1024ULL) // 1GB DDR3
@@ -99,20 +100,30 @@ struct fpgagpu_context {
  * XDMA Hardware Descriptor Format (32-byte aligned)
  */
 struct xdma_desc {
-    u32 control;         /* Magic (0xAD4B0000), EOP (bit 0), IRQ (bit 1) */
-    u32 bytes;           /* Transfer size in bytes */
-    u64 src_addr;        /* Source DMA Address (Host System RAM) */
-    u64 dst_addr;        /* Destination AXI Address (FPGA internal buffer) */
-    u64 next_desc;       /* Next Descriptor DMA Address (Host System RAM) */
+    __le32 control;      /* Magic and descriptor control bits */
+    __le32 bytes;
+    __le64 src_addr;
+    __le64 dst_addr;
+    __le64 next_desc;
 } __packed;
 
 #define XDMA_DESC_MAGIC 0xAD4B0000
-#define XDMA_DESC_EOP   (1u << 0)
+#define XDMA_DESC_STOP  (1u << 0)
+static_assert(sizeof(struct xdma_desc) == 32);
+
+struct fpgagpu_dma_request;
+
+/* One owner per physical engine, from programming through confirmed stop. */
+struct fpgagpu_dma_engine {
+    struct mutex lock;
+    bool faulted;
+    struct fpgagpu_dma_request *quarantined;
+};
 
 struct fpgagpu_dev {
     int minor;
     struct cdev cdev;
-    struct device *device;
+    struct device chardev; /* owns this object's lifetime, including open fds */
     struct pci_dev *pci_dev;
     void __iomem *csr_base;  // Mapped PCIe BAR0 (AXI-Lite to BRAM & GPU Control Registers)
     void __iomem *dma_base;  // Mapped PCIe BAR1 (XDMA Config & Status Registers)
@@ -120,7 +131,9 @@ struct fpgagpu_dev {
 
     struct fpgagpu_ring_buffer *ring; // Points to ring buffer in BRAM
     spinlock_t global_lock;           // Lock among multiple CPU producer threads
-    struct mutex dma_mutex;           // Mutex serializing DMA operations and buffer access
+    struct rw_semaphore io_sem;      /* readers: file operations; writer: remove */
+    bool disconnected;
+    struct fpgagpu_dma_engine dma[2]; /* H2C and C2H channel 0 */
 
     struct list_head ctx_list;
     spinlock_t ctx_lock;
@@ -128,16 +141,6 @@ struct fpgagpu_dev {
     wait_queue_head_t wait_q;
     int irq_fired;
 
-    void *ring_buffer;
-    dma_addr_t dma_handle;
-
-    struct xdma_desc *desc_ring;
-    dma_addr_t desc_ring_dma_addr;
-    struct page **pinned_pages;
-    int num_pinned_pages;
-
-    struct scatterlist *sgl;
-    int sgl_nents;
 };
 
 #define fpgagpu_dev fpgagpu_dev
@@ -149,6 +152,8 @@ extern struct class *g_fpgagpu_class;
 
 long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int fpgagpu_dma_transfer(struct fpgagpu_dev *dev, const struct fpgagpu_dma_param *dma_param);
+int fpgagpu_dma_init(struct fpgagpu_dev *dev);
+void fpgagpu_dma_shutdown(struct fpgagpu_dev *dev);
 int fpgagpu_mmap(struct file *file, struct vm_area_struct *vma);
 void fpgagpu_hw_work_func(struct work_struct *work);
 irqreturn_t fpgagpu_irq_handler(int irq, void *dev_id);

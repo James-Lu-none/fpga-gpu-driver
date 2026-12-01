@@ -1,6 +1,6 @@
 #include "../include/kmd/fpgagpu_core.h"
 
-long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct fpgagpu_context *ctx = file->private_data;
     struct fpgagpu_dev *dev = ctx->dev;
@@ -165,4 +165,20 @@ long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
             return -ENOTTY;
     }
     return 0;
+}
+
+long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    struct fpgagpu_context *ctx = file->private_data;
+    struct fpgagpu_dev *dev = ctx->dev;
+    long ret;
+
+    if (down_read_interruptible(&dev->io_sem))
+        return -ERESTARTSYS;
+    if (dev->disconnected)
+        ret = -ENODEV;
+    else
+        ret = fpgagpu_dispatch_ioctl(file, cmd, arg);
+    up_read(&dev->io_sem);
+    return ret;
 }

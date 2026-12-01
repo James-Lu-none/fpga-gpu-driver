@@ -1,236 +1,329 @@
 #include "../include/kmd/fpgagpu_core.h"
+#include <linux/iopoll.h>
+#include <linux/sched/signal.h>
+#include <linux/vmalloc.h>
 
-/* Direction-specific settings; the transfer lifecycle is shared. */
-struct fpgagpu_dma_channel {
-    u32 ctrl;
-    u32 status;
-    u32 sg_lo;
-    u32 sg_hi;
-    u32 sg_adj;
-    enum dma_data_direction dma_dir;
-    unsigned int gup_flags;
+#define DMA_MAX_BYTES       (32U * 1024 * 1024)
+#define DMA_MAX_PAGES       8192
+#define DMA_TIMEOUT_US      5000000
+#define DMA_STOP_TIMEOUT_US 100000
+
+#define CH_CTRL       0x04
+#define CH_STATUS     0x40
+#define CH_STATUS_RC  0x44
+#define CH_COMPLETED  0x48
+#define CH_IRQ_ENABLE 0x90
+#define CH_SG_LO      0x4080
+#define CH_SG_HI      0x4084
+#define CH_SG_ADJ     0x4088
+#define CH_BUSY       BIT(0)
+#define CH_ERRORS     (BIT(3) | BIT(4) | GENMASK(23, 9))
+
+struct fpgagpu_dma_config {
+	unsigned int index;
+	u32 base;
+	enum dma_data_direction direction;
+	unsigned int gup_flags;
 };
 
-static const struct fpgagpu_dma_channel h2c_channel = {
-    .ctrl = XDMA_H2C_CHAN0_CTRL,
-    .status = XDMA_H2C_CHAN0_STATUS,
-    .sg_lo = XDMA_H2C_CHAN0_SG_LO,
-    .sg_hi = XDMA_H2C_CHAN0_SG_HI,
-    .sg_adj = XDMA_H2C_CHAN0_SG_ADJ,
-    .dma_dir = DMA_TO_DEVICE,
-    .gup_flags = 0,
+static const struct fpgagpu_dma_config dma_configs[] = {
+	{ .index = 0, .base = 0, .direction = DMA_TO_DEVICE, .gup_flags = 0 },
+	{ .index = 1, .base = 0x1000, .direction = DMA_FROM_DEVICE,
+	  .gup_flags = FOLL_WRITE },
 };
 
-static const struct fpgagpu_dma_channel c2h_channel = {
-    .ctrl = XDMA_C2H_CHAN0_CTRL,
-    .status = XDMA_C2H_CHAN0_STATUS,
-    .sg_lo = XDMA_C2H_CHAN0_SG_LO,
-    .sg_hi = XDMA_C2H_CHAN0_SG_HI,
-    .sg_adj = XDMA_C2H_CHAN0_SG_ADJ,
-    .dma_dir = DMA_FROM_DEVICE,
-    .gup_flags = FOLL_WRITE,
+/* Every ioctl owns one request, including concurrent calls on the same fd. */
+struct fpgagpu_dma_request {
+	struct pci_dev *pdev;
+	enum dma_data_direction direction;
+	struct page **pages;
+	unsigned int nr_pages;
+	struct sg_table sgt;
+	bool sg_allocated;
+	bool mapped;
+	struct xdma_desc *descs;
+	dma_addr_t desc_dma;
+	size_t desc_bytes;
+	bool started;
+	bool active; /* Cleared only by a fresh, valid busy=0 status after stop. */
 };
 
-static const struct fpgagpu_dma_channel *
-fpgagpu_dma_select_channel(u32 direction)
+static const struct fpgagpu_dma_config *select_channel(u32 direction)
 {
-    switch (direction) {
-    case FPGAGPU_DMA_TO_DEVICE:
-        return &h2c_channel;
-    case FPGAGPU_DMA_FROM_DEVICE:
-        return &c2h_channel;
-    default:
-        return NULL;
-    }
+	switch (direction) {
+	case FPGAGPU_DMA_TO_DEVICE:
+		return &dma_configs[0];
+	case FPGAGPU_DMA_FROM_DEVICE:
+		return &dma_configs[1];
+	default:
+		return NULL;
+	}
 }
 
-/*
- * Caller holds dma_mutex. Handles partial preparation, or a transfer whose
- * hardware accesses have finished. dirty is false for preparation failures.
- * This function releases resources; it does not stop the DMA engine.
- */
-static void fpgagpu_dma_release(
-    struct fpgagpu_dev *dev,
-    const struct fpgagpu_dma_channel *channel,
-    bool dirty
-)
+/* The engine must no longer be able to access this request. */
+static void request_release(struct fpgagpu_dma_request *req)
 {
-    int i;
+	if (WARN_ON_ONCE(req->active))
+		return;
 
-    if (dev->sgl_nents > 0) {
-        /* Unmap takes the original entry count, not the mapped segment count. */
-        dma_unmap_sg(&dev->pci_dev->dev, dev->sgl,
-                     dev->num_pinned_pages, channel->dma_dir);
-        dev->sgl_nents = 0;
-    }
-
-    kfree(dev->sgl);
-    dev->sgl = NULL;
-
-    for (i = 0; i < dev->num_pinned_pages; i++) {
-        if (dirty)
-            set_page_dirty_lock(dev->pinned_pages[i]);
-        put_page(dev->pinned_pages[i]);
-    }
-    dev->num_pinned_pages = 0;
+	if (req->descs)
+		dma_free_coherent(&req->pdev->dev, req->desc_bytes,
+				  req->descs, req->desc_dma);
+	if (req->mapped)
+		dma_unmap_sgtable(&req->pdev->dev, &req->sgt, req->direction, 0);
+	if (req->sg_allocated)
+		sg_free_table(&req->sgt);
+	if (req->nr_pages)
+		unpin_user_pages_dirty_lock(req->pages, req->nr_pages,
+			req->started && req->direction == DMA_FROM_DEVICE);
+	kvfree(req->pages);
+	pci_dev_put(req->pdev);
+	kfree(req);
 }
 
-/*
- * Caller holds dma_mutex and starts with no per-transfer resources.
- * On success the caller owns the prepared resources; on failure none remain.
- * No hardware transfer is started here.
- */
-static int fpgagpu_dma_prepare(
-    struct fpgagpu_dev *dev,
-    const struct fpgagpu_dma_channel *channel,
-    const struct fpgagpu_dma_param *dma_param
-)
+/* No channel lock is needed: every resource below belongs to this request. */
+static int request_prepare(struct fpgagpu_dev *dev,
+			   const struct fpgagpu_dma_config *cfg,
+			   const struct fpgagpu_dma_param *param,
+			   struct fpgagpu_dma_request **result)
 {
-    unsigned int page_offset, remaining;
-    int num_pages, pinned, i;
-    int ret;
+	struct fpgagpu_dma_request *req;
+	unsigned int offset, nr_pages;
+	long pinned;
+	int ret;
 
-    page_offset = offset_in_page((unsigned long)dma_param->host_vaddr);
-    num_pages = DIV_ROUND_UP(page_offset + dma_param->size, PAGE_SIZE);
-    if (num_pages > 8192)
-        return -EINVAL;
+	offset = offset_in_page((unsigned long)param->host_vaddr);
+	nr_pages = DIV_ROUND_UP(offset + param->size, PAGE_SIZE);
+	if (nr_pages > DMA_MAX_PAGES)
+		return -EINVAL;
 
-    /* Keep a negative error out of the owned-page count. */
-    pinned = get_user_pages_fast((unsigned long)dma_param->host_vaddr & PAGE_MASK,
-                                 num_pages, channel->gup_flags,
-                                 dev->pinned_pages);
-    if (pinned < 0) {
-        pr_err("fpgagpu-Core: get_user_pages_fast failed: %d\n", pinned);
-        return pinned;
-    }
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+	req->pdev = pci_dev_get(dev->pci_dev);
+	req->direction = cfg->direction;
+	req->pages = kvmalloc_array(nr_pages, sizeof(*req->pages), GFP_KERNEL);
+	if (!req->pages) {
+		ret = -ENOMEM;
+		goto out_release;
+	}
 
-    dev->num_pinned_pages = pinned;
-    if (pinned != num_pages) {
-        ret = -EFAULT;
-        goto out_release;
-    }
+	pinned = pin_user_pages_fast((unsigned long)param->host_vaddr & PAGE_MASK,
+				    nr_pages, cfg->gup_flags, req->pages);
+	if (pinned < 0) {
+		ret = pinned;
+		goto out_release;
+	}
+	req->nr_pages = pinned;
+	if (pinned != nr_pages) {
+		ret = -EFAULT;
+		goto out_release;
+	}
 
-    dev->sgl = kmalloc_array(pinned, sizeof(*dev->sgl), GFP_KERNEL);
-    if (!dev->sgl) {
-        ret = -ENOMEM;
-        goto out_release;
-    }
+	ret = sg_alloc_table_from_pages(&req->sgt, req->pages, nr_pages,
+					offset, param->size, GFP_KERNEL);
+	if (ret)
+		goto out_release;
+	req->sg_allocated = true;
 
-    sg_init_table(dev->sgl, pinned);
-    remaining = dma_param->size;
-    for (i = 0; i < pinned; i++) {
-        unsigned int length = min_t(unsigned int, remaining, PAGE_SIZE - page_offset);
+	ret = dma_map_sgtable(&req->pdev->dev, &req->sgt, req->direction, 0);
+	if (ret)
+		goto out_release;
+	req->mapped = true;
 
-        sg_set_page(&dev->sgl[i], dev->pinned_pages[i], length, page_offset);
-        remaining -= length;
-        page_offset = 0;
-    }
-
-    dev->sgl_nents = dma_map_sg(&dev->pci_dev->dev, dev->sgl, pinned,
-                               channel->dma_dir);
-    if (!dev->sgl_nents) {
-        pr_err("fpgagpu-Core: dma_map_sg failed\n");
-        ret = -ENOMEM;
-        goto out_release;
-    }
-
-    return 0;
+	req->desc_bytes = req->sgt.nents * sizeof(*req->descs);
+	req->descs = dma_alloc_coherent(&req->pdev->dev, req->desc_bytes,
+					&req->desc_dma, GFP_KERNEL);
+	if (!req->descs) {
+		ret = -ENOMEM;
+		goto out_release;
+	}
+	*result = req;
+	return 0;
 
 out_release:
-    fpgagpu_dma_release(dev, channel, false);
-    return ret;
+	request_release(req);
+	return ret;
 }
 
-static void fpgagpu_dma_build_descriptors(
-    struct fpgagpu_dev *dev,
-    const struct fpgagpu_dma_channel *channel,
-    const struct fpgagpu_dma_param *dma_param
-)
+static void build_descriptors(struct fpgagpu_dma_request *req, u64 vram)
 {
-    struct scatterlist *sg;
-    u64 cur_ddr3 = dma_param->ddr3_addr;
-    int i;
+	struct scatterlist *sg;
+	unsigned int i;
 
-    for_each_sg(dev->sgl, sg, dev->sgl_nents, i) {
-        u32 len = sg_dma_len(sg);
+	for_each_sgtable_dma_sg(&req->sgt, sg, i) {
+		dma_addr_t host = sg_dma_address(sg);
+		u32 control = XDMA_DESC_MAGIC;
+		u64 next = 0;
+		u32 bytes = sg_dma_len(sg);
 
-        if (channel->dma_dir == DMA_TO_DEVICE) {
-            dev->desc_ring[i].src_addr = sg_dma_address(sg);
-            dev->desc_ring[i].dst_addr = cur_ddr3;
-        } else {
-            dev->desc_ring[i].src_addr = cur_ddr3;
-            dev->desc_ring[i].dst_addr = sg_dma_address(sg);
-        }
-        cur_ddr3 += len;
-        dev->desc_ring[i].bytes = len;
-        dev->desc_ring[i].control = XDMA_DESC_MAGIC;
+		if (i + 1 < req->sgt.nents)
+			next = req->desc_dma + (i + 1) * sizeof(*req->descs);
+		else
+			control |= XDMA_DESC_STOP;
 
-        if (i < dev->sgl_nents - 1) {
-            dev->desc_ring[i].next_desc = dev->desc_ring_dma_addr + (i + 1) * sizeof(struct xdma_desc);
-        } else {
-            dev->desc_ring[i].next_desc = 0;
-            dev->desc_ring[i].control |= XDMA_DESC_EOP;
-        }
-    }
+		req->descs[i].control = cpu_to_le32(control);
+		req->descs[i].bytes = cpu_to_le32(bytes);
+		req->descs[i].src_addr = cpu_to_le64(
+			req->direction == DMA_TO_DEVICE ? host : vram);
+		req->descs[i].dst_addr = cpu_to_le64(
+			req->direction == DMA_TO_DEVICE ? vram : host);
+		req->descs[i].next_desc = cpu_to_le64(next);
+		vram += bytes;
+	}
 }
 
-/* dma_param is a kernel copy owned by the synchronous caller. */
-int fpgagpu_dma_transfer(struct fpgagpu_dev *dev, const struct fpgagpu_dma_param *dma_param)
+/* Stop is a request; busy=0 is the retirement condition (PG195). */
+static int stop_channel(struct fpgagpu_dev *dev,
+			const struct fpgagpu_dma_config *cfg)
 {
-    const struct fpgagpu_dma_channel *channel;
-    int timeout;
-    int ret;
+	void __iomem *base = dev->dma_base + cfg->base;
+	u32 status;
+	int ret;
 
-    if (dma_param->size == 0 || dma_param->host_vaddr == 0)
-        return -EINVAL;
-    if (dma_param->size > 32 * 1024 * 1024)
-        return -EINVAL;
-    if (dma_param->host_vaddr > (u64)ULONG_MAX - (dma_param->size - 1))
-        return -EINVAL;
+	iowrite32(0, base + CH_CTRL);
+	ret = read_poll_timeout(ioread32, status,
+			       status == U32_MAX || !(status & CH_BUSY),
+			       50, DMA_STOP_TIMEOUT_US, false, base + CH_STATUS);
+	if (ret)
+		return ret;
+	return status == U32_MAX ? -ENODEV : 0;
+}
 
-    channel = fpgagpu_dma_select_channel(dma_param->direction);
-    if (!channel)
-        return -EINVAL;
+/* Caller owns the physical engine until completion and stop confirmation. */
+static int request_run(struct fpgagpu_dev *dev,
+			const struct fpgagpu_dma_config *cfg,
+			struct fpgagpu_dma_request *req)
+{
+	struct fpgagpu_dma_engine *engine = &dev->dma[cfg->index];
+	void __iomem *base = dev->dma_base + cfg->base;
+	u32 status;
+	int ret, stop_ret;
 
-    // before DMA starts, user might interrupt waiting for the lock, so use interruptible mutex
-    if (mutex_lock_interruptible(&dev->dma_mutex))
-        return -ERESTARTSYS;
+	if (engine->faulted)
+		return -EIO;
+	status = ioread32(base + CH_STATUS);
+	if (status == U32_MAX)
+		return -ENODEV;
+	if (status & CH_BUSY)
+		return -EBUSY;
 
-    if (dma_param->ddr3_addr >= FPGAGPU_VRAM_TOTAL_SIZE ||
-        dma_param->ddr3_addr > FPGAGPU_VRAM_TOTAL_SIZE - dma_param->size) {
-        ret = -EINVAL;
-        goto out_unlock;
-    }
+	/* Firmware MSI is separate; these DMA channels are polled. */
+	iowrite32(0, base + CH_IRQ_ENABLE);
+	ioread32(base + CH_STATUS_RC);
+	iowrite32(lower_32_bits(req->desc_dma), base + CH_SG_LO);
+	iowrite32(upper_32_bits(req->desc_dma), base + CH_SG_HI);
+	iowrite32(0, base + CH_SG_ADJ);
+	dma_wmb();
+	req->active = true;
+	req->started = true;
+	iowrite32(CH_BUSY | CH_ERRORS, base + CH_CTRL);
 
-    ret = fpgagpu_dma_prepare(dev, channel, dma_param);
-    if (ret)
-        goto out_unlock;
+	ret = read_poll_timeout(ioread32, status,
+		status == U32_MAX || (status & CH_ERRORS) ||
+		signal_pending(current) ||
+		(!(status & CH_BUSY) &&
+		 (ioread32(base + CH_COMPLETED) & GENMASK(23, 0)) >= req->sgt.nents),
+		50, DMA_TIMEOUT_US, false, base + CH_STATUS);
+	if (status == U32_MAX)
+		ret = -ENODEV;
+	else if (status & CH_ERRORS)
+		ret = -EIO;
+	else if (signal_pending(current))
+		ret = -EINTR; /* Hardware started: do not automatically restart the ioctl. */
 
-    fpgagpu_dma_build_descriptors(dev, channel, dma_param);
+	stop_ret = stop_channel(dev, cfg);
+	if (stop_ret) {
+		engine->faulted = true;
+		engine->quarantined = req;
+		dev_err(&dev->pci_dev->dev,
+			"DMA channel %u did not stop; request retained until recovery\n",
+			cfg->index);
+		return -EIO;
+	}
+	req->active = false;
+	return ret;
+}
 
-    iowrite32(lower_32_bits(dev->desc_ring_dma_addr), dev->dma_base + channel->sg_lo);
-    iowrite32(upper_32_bits(dev->desc_ring_dma_addr), dev->dma_base + channel->sg_hi);
-    iowrite32(0, dev->dma_base + channel->sg_adj);
-    iowrite32(1, dev->dma_base + channel->ctrl);
+/* io_sem is held by the ioctl dispatcher throughout this operation. */
+int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
+			 const struct fpgagpu_dma_param *param)
+{
+	const struct fpgagpu_dma_config *cfg;
+	struct fpgagpu_dma_engine *engine;
+	struct fpgagpu_dma_request *req;
+	int ret;
 
-    /* Existing polling behavior; stop/drain validation is a separate fix. */
-    timeout = 10000000;
-    while ((ioread32(dev->dma_base + channel->status) & 1) != 0 && --timeout > 0)
-        cpu_relax();
-    iowrite32(0, dev->dma_base + channel->ctrl);
+	if (!param->size || param->size > DMA_MAX_BYTES || !param->host_vaddr ||
+	    param->host_vaddr > (u64)ULONG_MAX - (param->size - 1) ||
+	    param->ddr3_addr >= FPGAGPU_VRAM_TOTAL_SIZE ||
+	    param->size > FPGAGPU_VRAM_TOTAL_SIZE - param->ddr3_addr)
+		return -EINVAL;
+	cfg = select_channel(param->direction);
+	if (!cfg)
+		return -EINVAL;
+	engine = &dev->dma[cfg->index];
 
-    /*
-     * TODO: Prove the engine is quiescent before release, including on timeout.
-     * A stop write alone is not proof that DMA has finished.
-     */
-    fpgagpu_dma_release(dev, channel, channel->dma_dir == DMA_FROM_DEVICE);
+	ret = request_prepare(dev, cfg, param, &req);
+	if (ret)
+		return ret;
+	build_descriptors(req, param->ddr3_addr);
 
-    if (timeout == 0) {
-        pr_err("fpgagpu-Core: DMA transfer timed out!\n");
-        ret = -ETIMEDOUT;
-    }
+	/* Same engine serializes; independent engines may execute concurrently. */
+	if (mutex_lock_interruptible(&engine->lock)) {
+		ret = -ERESTARTSYS;
+		goto out_release;
+	}
+	ret = request_run(dev, cfg, req);
+	mutex_unlock(&engine->lock);
 
-out_unlock:
-    mutex_unlock(&dev->dma_mutex);
-    return ret;
+	/* A faulted engine owns its still-active request; never free it here. */
+	if (req->active)
+		return ret;
+out_release:
+	request_release(req);
+	return ret;
+}
+
+/* Probe must not revive an old, still-active engine by enabling bus mastering. */
+int fpgagpu_dma_init(struct fpgagpu_dev *dev)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(dma_configs); i++)
+		mutex_init(&dev->dma[i].lock);
+	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
+		iowrite32(0, dev->dma_base + dma_configs[i].base + CH_IRQ_ENABLE);
+		ret = stop_channel(dev, &dma_configs[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* remove owns io_sem for writing: no request can still be preparing or running. */
+void fpgagpu_dma_shutdown(struct fpgagpu_dev *dev)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
+		struct fpgagpu_dma_request *req = dev->dma[i].quarantined;
+		int ret = stop_channel(dev, &dma_configs[i]);
+
+		if (!req)
+			continue;
+		if (ret) {
+			/*
+			 * Deliberate fail-stop leak, including the PCI device reference.
+			 * Clearing bus master does not prove outstanding requests drained.
+			 */
+			dev_err(&dev->pci_dev->dev,
+				"DMA channel %u remains active; resources require host recovery\n", i);
+		} else {
+			req->active = false;
+			request_release(req);
+		}
+		dev->dma[i].quarantined = NULL;
+	}
 }
