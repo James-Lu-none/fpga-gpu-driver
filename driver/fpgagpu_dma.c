@@ -5,7 +5,7 @@
 
 #define DMA_MAX_BYTES       (32U * 1024 * 1024)
 #define DMA_MAX_PAGES       8192
-#define DMA_TIMEOUT_US      5000000
+#define DMA_TIMEOUT_MS      5000
 #define DMA_STOP_TIMEOUT_US 100000
 
 #define CH_CTRL       0x04
@@ -44,6 +44,7 @@ static const struct fpgagpu_dma_config dma_configs[] = {
 
 /* Every ioctl owns one request, including concurrent calls on the same fd. */
 struct fpgagpu_dma_request {
+	struct fpgagpu_dev *owner;
 	struct pci_dev *pdev;
 	enum dma_data_direction direction;
 	struct page **pages;
@@ -93,6 +94,7 @@ static void request_release(struct fpgagpu_dma_request *req)
 			req->started && req->direction == DMA_FROM_DEVICE);
 	kvfree(req->pages);
 	pci_dev_put(req->pdev);
+	atomic64_dec(&req->owner->live_dma_requests);
 	kfree(req);
 }
 
@@ -115,6 +117,8 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	req = kzalloc(sizeof(*req), GFP_KERNEL);
 	if (!req)
 		return -ENOMEM;
+	req->owner = dev;
+	atomic64_inc(&dev->live_dma_requests);
 	req->pdev = pci_dev_get(dev->pci_dev);
 	req->direction = cfg->direction;
 	init_completion(&req->finished);
@@ -319,7 +323,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 
 	waited = wait_for_completion_interruptible_timeout(&req->finished,
-							msecs_to_jiffies(5000));
+							msecs_to_jiffies(DMA_TIMEOUT_MS));
 	/* Retire the IRQ cookie before any resource can be released/reused. */
 	spin_lock_irqsave(&engine->irq_lock, flags);
 	req->armed = false;

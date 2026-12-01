@@ -19,13 +19,14 @@ static ssize_t dma_stats_show(struct device *device,
 		"h2c_irqs=%lld c2h_irqs=%lld h2c_done=%lld c2h_done=%lld "
 		"h2c_timeouts=%lld c2h_timeouts=%lld h2c_errors=%lld c2h_errors=%lld "
 		"h2c_drain_failures=%lld c2h_drain_failures=%lld "
-		"h2c_faulted=%u c2h_faulted=%u\n",
+		"h2c_faulted=%u c2h_faulted=%u live_requests=%lld\n",
 		atomic64_read(&h->irqs), atomic64_read(&c->irqs),
 		atomic64_read(&h->done), atomic64_read(&c->done),
 		atomic64_read(&h->timeouts), atomic64_read(&c->timeouts),
 		atomic64_read(&h->errors), atomic64_read(&c->errors),
 		atomic64_read(&h->drain_failures), atomic64_read(&c->drain_failures),
-		READ_ONCE(h->faulted), READ_ONCE(c->faulted));
+		READ_ONCE(h->faulted), READ_ONCE(c->faulted),
+		atomic64_read(&dev->live_dma_requests));
 }
 static DEVICE_ATTR_RO(dma_stats);
 static struct attribute *fpgagpu_attrs[] = {

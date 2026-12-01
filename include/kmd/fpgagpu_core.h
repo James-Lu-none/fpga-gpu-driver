@@ -142,6 +142,7 @@ struct fpgagpu_dev {
     struct rw_semaphore io_sem;      /* readers: file operations; writer: remove */
     bool disconnected;
     struct fpgagpu_dma_engine dma[2]; /* H2C and C2H channel 0 */
+    atomic64_t live_dma_requests;
 
     struct list_head ctx_list;
     spinlock_t ctx_lock;
