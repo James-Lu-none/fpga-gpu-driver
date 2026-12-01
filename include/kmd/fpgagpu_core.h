@@ -23,10 +23,10 @@
 #include <linux/completion.h>
 #include "../uapi/fpgagpu_ioctl.h"
 
-#define FPGAGPU_VRAM_TOTAL_SIZE       (1024ULL * 1024ULL * 1024ULL) // 1GB DDR3
-#define FPGAGPU_KERNEL_STAGING_OFFSET 0x00010000 // BAR0 BRAM Staging Buffer for Dynamic Kernels (16KB)
-#define FPGAGPU_RING_OFFSET           0x00018000 // Direct BAR0 BRAM Ring Buffer Offset (32KB)
-#define FPGAGPU_CP_IRQ_OFFSET         0x00020000 // Host-to-PicoRV32 command IRQ register
+#define FPGAGPU_VRAM_TOTAL_SIZE       (1024ULL * 1024ULL * 1024ULL) /* 1 GiB DDR3 */
+#define FPGAGPU_KERNEL_STAGING_OFFSET 0x00010000 /* BAR0 BRAM kernel staging (16 KiB) */
+#define FPGAGPU_RING_OFFSET           0x00018000 /* BAR0 BRAM ring (32 KiB) */
+#define FPGAGPU_CP_IRQ_OFFSET         0x00020000 /* Host-to-PicoRV32 command IRQ */
 /* The 32 KiB window includes a 64-byte header and 511 64-byte commands.
  * One command slot stays empty to distinguish a full ring from an empty one.
  */
@@ -35,17 +35,17 @@
 /*
  * XDMA Hardware Engine Control Registers (Mapped to BAR1)
  */
-#define XDMA_H2C_CHAN0_CTRL   0x0004 // H2C Channel 0 Control Register (Write 1 to Run)
-#define XDMA_H2C_CHAN0_STATUS 0x0040 // H2C Channel 0 Status Register (Bit 0: Busy)
-#define XDMA_H2C_CHAN0_SG_LO  0x4080 // H2C Channel 0 SGDMA First Descriptor Address Low
-#define XDMA_H2C_CHAN0_SG_HI  0x4084 // H2C Channel 0 SGDMA First Descriptor Address High
-#define XDMA_H2C_CHAN0_SG_ADJ 0x4088 // H2C Channel 0 SGDMA Adjacent Descriptors
+#define XDMA_H2C_CHAN0_CTRL   0x0004 /* H2C channel 0 control (bit 0: run) */
+#define XDMA_H2C_CHAN0_STATUS 0x0040 /* H2C channel 0 status (bit 0: busy) */
+#define XDMA_H2C_CHAN0_SG_LO  0x4080 /* First descriptor address, low 32 bits */
+#define XDMA_H2C_CHAN0_SG_HI  0x4084 /* First descriptor address, high 32 bits */
+#define XDMA_H2C_CHAN0_SG_ADJ 0x4088 /* Adjacent descriptors */
 
-#define XDMA_C2H_CHAN0_CTRL   0x1004 // C2H Channel 0 Control Register (Write 1 to Run)
-#define XDMA_C2H_CHAN0_STATUS 0x1040 // C2H Channel 0 Status Register (Bit 0: Busy)
-#define XDMA_C2H_CHAN0_SG_LO  0x5080 // C2H Channel 0 SGDMA First Descriptor Address Low
-#define XDMA_C2H_CHAN0_SG_HI  0x5084 // C2H Channel 0 SGDMA First Descriptor Address High
-#define XDMA_C2H_CHAN0_SG_ADJ 0x5088 // C2H Channel 0 SGDMA Adjacent Descriptors
+#define XDMA_C2H_CHAN0_CTRL   0x1004 /* C2H channel 0 control (bit 0: run) */
+#define XDMA_C2H_CHAN0_STATUS 0x1040 /* C2H channel 0 status (bit 0: busy) */
+#define XDMA_C2H_CHAN0_SG_LO  0x5080 /* First descriptor address, low 32 bits */
+#define XDMA_C2H_CHAN0_SG_HI  0x5084 /* First descriptor address, high 32 bits */
+#define XDMA_C2H_CHAN0_SG_ADJ 0x5088 /* Adjacent descriptors */
 
 /*
  * Hardware Dispatch Packet Structure (64-byte aligned)
@@ -69,7 +69,8 @@ struct fpgagpu_dispatch_packet {
 #define cuda_task_descriptor fpgagpu_dispatch_packet
 
 /*
- * Lock-Free Ring Buffer (Mapped directly into FPGA BRAM via BAR0)
+ * Firmware command ring in FPGA BRAM, not a queue of host DMA requests.
+ * Host producers serialize with dev->global_lock; firmware advances head.
  */
 struct fpgagpu_ring_buffer {
     u32 head; /* Updated by PicoRV32 (Consumer) */
@@ -78,7 +79,11 @@ struct fpgagpu_ring_buffer {
     struct fpgagpu_dispatch_packet cmds[QUEUE_SIZE];
 };
 
-/* These layouts are shared with the command-processor firmware. */
+/*
+ * static_assert() checks at build time, before the driver can run.
+ * offsetof(type, member) is the member's byte offset within a structure.
+ * These checks keep the host and firmware views of BRAM identical.
+ */
 static_assert(sizeof(struct fpgagpu_dispatch_packet) == 64);
 static_assert(offsetof(struct fpgagpu_ring_buffer, cmds) == 64);
 static_assert(sizeof(struct fpgagpu_ring_buffer) == FPGAGPU_CP_IRQ_OFFSET - FPGAGPU_RING_OFFSET);
@@ -87,6 +92,11 @@ static_assert(sizeof(struct fpgagpu_ring_buffer) == FPGAGPU_CP_IRQ_OFFSET - FPGA
 
 extern int queue_mode;
 
+/*
+ * One context per independent open(), shared by dup()/inherited file handles.
+ * It is a software session, not a private copy of registers or VRAM.
+ * The per-context ring/wait/irq fields are not used by shared queue mode.
+ */
 struct fpgagpu_context {
     struct fpgagpu_dev *dev;
     struct fpgagpu_ring_buffer *ring;
@@ -98,7 +108,9 @@ struct fpgagpu_context {
 #define fpgagpu_context fpgagpu_context
 
 /*
- * XDMA Hardware Descriptor Format (32-byte aligned)
+ * One hardware descriptor describes one mapped DMA segment.
+ * __le32/__le64 mean little-endian fields; use cpu_to_le*() when filling them.
+ * __packed prevents compiler-added padding; allocation supplies alignment.
  */
 struct xdma_desc {
     __le32 control;      /* Magic and descriptor control bits */
@@ -112,15 +124,21 @@ struct xdma_desc {
 #define XDMA_DESC_STOP  (1u << 0)
 static_assert(sizeof(struct xdma_desc) == 32);
 
+/* Forward declaration: this header needs a pointer, not the private layout. */
 struct fpgagpu_dma_request;
 
-/* One owner per physical engine, from programming through confirmed stop. */
+/*
+ * One object per physical channel, shared by all contexts.
+ * lock: one caller owns the engine from programming through confirmed stop.
+ * irq_lock: short sections sharing active/request status with the IRQ handler.
+ * active is one running request, not a pending list; other callers wait on lock.
+ */
 struct fpgagpu_dma_engine {
     struct mutex lock;
     spinlock_t irq_lock;
     struct fpgagpu_dma_request *active;
     bool faulted;
-    struct fpgagpu_dma_request *quarantined;
+    struct fpgagpu_dma_request *quarantined; /* retained if stop cannot be proven */
     atomic64_t irqs;
     atomic64_t done;
     atomic64_t timeouts;
@@ -128,23 +146,24 @@ struct fpgagpu_dma_engine {
     atomic64_t drain_failures;
 };
 
+/* One object per PCIe device, allocated in probe and shared by all sessions. */
 struct fpgagpu_dev {
     int minor;
     struct cdev cdev;
     struct device chardev; /* owns this object's lifetime, including open fds */
     struct pci_dev *pci_dev;
-    void __iomem *csr_base;  // Mapped PCIe BAR0 (AXI-Lite to BRAM & GPU Control Registers)
-    void __iomem *dma_base;  // Mapped PCIe BAR1 (XDMA Config & Status Registers)
-    int irq;                 // Allocated PCI IRQ
+    void __iomem *csr_base;  /* BAR0: BRAM and GPU control registers */
+    void __iomem *dma_base;  /* BAR1: XDMA configuration and status */
+    int irq;                /* Linux IRQ number */
 
-    struct fpgagpu_ring_buffer *ring; // Points to ring buffer in BRAM
-    spinlock_t global_lock;           // Lock among multiple CPU producer threads
+    struct fpgagpu_ring_buffer *ring; /* firmware ring in BRAM */
+    spinlock_t global_lock;          /* serialize firmware ring producers */
     struct rw_semaphore io_sem;      /* readers: file operations; writer: remove */
     bool disconnected;
     struct fpgagpu_dma_engine dma[2]; /* H2C and C2H channel 0 */
     atomic64_t live_dma_requests;
 
-    struct list_head ctx_list;
+    struct list_head ctx_list; /* open sessions, not queued DMA requests */
     spinlock_t ctx_lock;
 
     wait_queue_head_t wait_q;

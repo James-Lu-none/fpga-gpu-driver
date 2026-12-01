@@ -3,11 +3,18 @@
 #include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
 
+/*
+ * Synchronous ioctl: prepare private resources -> own the channel -> start ->
+ * sleep for IRQ -> confirm stop -> release resources. There is no pending queue.
+ * Lock nesting: io_sem (read) -> engine->lock -> engine->irq_lock.
+ * The hard IRQ takes only irq_lock; it never waits for either sleeping lock.
+ */
 #define DMA_MAX_BYTES       (32U * 1024 * 1024)
 #define DMA_MAX_PAGES       8192
 #define DMA_TIMEOUT_MS      5000
 #define DMA_STOP_TIMEOUT_US 100000
 
+/* Byte offsets relative to the selected channel; bits below are register fields. */
 #define CH_CTRL       0x04
 #define CH_STATUS     0x40
 #define CH_STATUS_RC  0x44
@@ -16,6 +23,7 @@
 #define CH_SG_LO      0x4080
 #define CH_SG_HI      0x4084
 #define CH_SG_ADJ     0x4088
+/* BIT(n) = 1 shifted left n bits; GENMASK(h, l) includes bits l through h. */
 #define CH_BUSY       BIT(0)
 #define CH_ERRORS     (BIT(3) | BIT(4) | GENMASK(23, 9))
 #define CH_EVENTS     (CH_ERRORS | BIT(1) | BIT(2))
@@ -38,11 +46,16 @@ struct fpgagpu_dma_config {
 
 static const struct fpgagpu_dma_config dma_configs[] = {
 	{ .index = 0, .base = 0, .direction = DMA_TO_DEVICE, .gup_flags = 0 },
+	/* FROM_DEVICE means the FPGA writes host RAM, so user pages must be writable. */
 	{ .index = 1, .base = 0x1000, .direction = DMA_FROM_DEVICE,
 	  .gup_flags = FOLL_WRITE },
 };
 
-/* Every ioctl owns one request, including concurrent calls on the same fd. */
+/*
+ * Every ioctl owns one request, including concurrent calls on the same fd.
+ * pages -> sgt -> mapped DMA segments -> hardware descriptors describe the
+ * same transfer at different layers. None of them is a queue of user requests.
+ */
 struct fpgagpu_dma_request {
 	struct fpgagpu_dev *owner;
 	struct pci_dev *pdev;
@@ -55,11 +68,11 @@ struct fpgagpu_dma_request {
 	struct xdma_desc *descs;
 	dma_addr_t desc_dma;
 	size_t desc_bytes;
-	bool started;
+	bool started; /* device may have written C2H pages, even after an error */
 	bool active; /* Cleared only by a fresh, valid busy=0 status after stop. */
 	struct completion finished;
-	bool armed;
-	bool notified;
+	bool armed; /* IRQ handler may still attach an event to this request */
+	bool notified; /* terminal event already handled; avoid duplicate completion */
 	u32 irq_status;
 	u32 completed;
 };
@@ -79,19 +92,23 @@ static const struct fpgagpu_dma_config *select_channel(u32 direction)
 /* The engine must no longer be able to access this request. */
 static void request_release(struct fpgagpu_dma_request *req)
 {
+	/* WARN_ON_ONCE logs a kernel warning once; refuse unsafe cleanup if active. */
 	if (WARN_ON_ONCE(req->active))
 		return;
 
 	if (req->descs)
 		dma_free_coherent(&req->pdev->dev, req->desc_bytes,
 				  req->descs, req->desc_dma);
+	/* Undo DMA mapping before freeing the SG metadata or unpinning its pages. */
 	if (req->mapped)
 		dma_unmap_sgtable(&req->pdev->dev, &req->sgt, req->direction, 0);
 	if (req->sg_allocated)
 		sg_free_table(&req->sgt);
+	/* Pair each successful pin with an unpin; mark possible device writes dirty. */
 	if (req->nr_pages)
 		unpin_user_pages_dirty_lock(req->pages, req->nr_pages,
 			req->started && req->direction == DMA_FROM_DEVICE);
+	/* kvmalloc_array may use kmalloc or vmalloc; kvfree handles either result. */
 	kvfree(req->pages);
 	pci_dev_put(req->pdev);
 	atomic64_dec(&req->owner->live_dma_requests);
@@ -109,6 +126,7 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	long pinned;
 	int ret;
 
+	/* Include the partial first page; DIV_ROUND_UP rounds the page count upward. */
 	offset = offset_in_page((unsigned long)param->host_vaddr);
 	nr_pages = DIV_ROUND_UP(offset + param->size, PAGE_SIZE);
 	if (nr_pages > DMA_MAX_PAGES)
@@ -119,6 +137,7 @@ static int request_prepare(struct fpgagpu_dev *dev,
 		return -ENOMEM;
 	req->owner = dev;
 	atomic64_inc(&dev->live_dma_requests);
+	/* Hold the PCI software object until all DMA allocations/mappings are undone. */
 	req->pdev = pci_dev_get(dev->pci_dev);
 	req->direction = cfg->direction;
 	init_completion(&req->finished);
@@ -128,36 +147,49 @@ static int request_prepare(struct fpgagpu_dev *dev,
 		goto out_release;
 	}
 
+	/*
+	 * PAGE_MASK rounds down to a page boundary. Pin the backing pages so their
+	 * memory remains available to DMA; the user virtual address is not a DMA address.
+	 * The API returns a page count (possibly partial), or a negative errno.
+	 */
 	pinned = pin_user_pages_fast((unsigned long)param->host_vaddr & PAGE_MASK,
 				    nr_pages, cfg->gup_flags, req->pages);
 	if (pinned < 0) {
 		ret = pinned;
 		goto out_release;
 	}
+	/* Record partial success too, so request_release unpins exactly those pages. */
 	req->nr_pages = pinned;
 	if (pinned != nr_pages) {
 		ret = -EFAULT;
 		goto out_release;
 	}
 
+	/* SG groups adjacent physical pages; one descriptor need not equal one page. */
 	ret = sg_alloc_table_from_pages(&req->sgt, req->pages, nr_pages,
 					offset, param->size, GFP_KERNEL);
 	if (ret)
 		goto out_release;
 	req->sg_allocated = true;
 
+	/*
+	 * DMA API supplies device-visible addresses and cache/IOMMU handling.
+	 * Mapping can merge entries: nents is mapped segments, orig_nents is input SG.
+	 */
 	ret = dma_map_sgtable(&req->pdev->dev, &req->sgt, req->direction, 0);
 	if (ret)
 		goto out_release;
 	req->mapped = true;
 
 	req->desc_bytes = req->sgt.nents * sizeof(*req->descs);
+	/* Returns a CPU pointer and a separate DMA address for the same descriptor RAM. */
 	req->descs = dma_alloc_coherent(&req->pdev->dev, req->desc_bytes,
 					&req->desc_dma, GFP_KERNEL);
 	if (!req->descs) {
 		ret = -ENOMEM;
 		goto out_release;
 	}
+	/* Output parameter: publish ownership to the caller only after full success. */
 	*result = req;
 	return 0;
 
@@ -171,12 +203,14 @@ static void build_descriptors(struct fpgagpu_dma_request *req, u64 vram)
 	struct scatterlist *sg;
 	unsigned int i;
 
+	/* Iterate mapped segments, using DMA addresses rather than CPU/physical ones. */
 	for_each_sgtable_dma_sg(&req->sgt, sg, i) {
 		dma_addr_t host = sg_dma_address(sg);
 		u32 control = XDMA_DESC_MAGIC;
 		u64 next = 0;
 		u32 bytes = sg_dma_len(sg);
 
+		/* Link this transfer's segments; the final descriptor requests stop + IRQ. */
 		if (i + 1 < req->sgt.nents)
 			next = req->desc_dma + (i + 1) * sizeof(*req->descs);
 		else
@@ -202,6 +236,11 @@ static int stop_channel(struct fpgagpu_dev *dev,
 	int ret;
 
 	iowrite32(0, base + CH_CTRL);
+	/*
+	 * Bounded stop validation, not normal completion waiting. Read status until
+	 * idle or inaccessible, sleeping between retries (sleep bound 50 us, total
+	 * timeout 100 ms). All-ones is treated as inaccessible, never proof of idle.
+	 */
 	ret = read_poll_timeout(ioread32, status,
 			       status == U32_MAX || !(status & CH_BUSY),
 			       50, DMA_STOP_TIMEOUT_US, false, base + CH_STATUS);
@@ -216,6 +255,7 @@ static bool drop_completion(unsigned int index)
 	unsigned int old = READ_ONCE(irq_drop_mask);
 
 	while (old & BIT(index)) {
+		/* Atomic compare/exchange returns the old value; retry if another CPU won. */
 		unsigned int seen = cmpxchg(&irq_drop_mask, old, old & ~BIT(index));
 
 		if (seen == old)
@@ -227,6 +267,7 @@ static bool drop_completion(unsigned int index)
 
 void fpgagpu_irq_disable(struct fpgagpu_dev *dev)
 {
+	/* SET/CLEAR changes only bits written as 1; no read/modify/write is needed. */
 	iowrite32(~0U, dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(~0U, dev->dma_base + IRQ_USER_EN_CLR);
 	ioread32(dev->dma_base + 0x2040); /* Flush posted masks. */
@@ -257,13 +298,19 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 
 		if (!(sources & BIT(i)))
 			continue;
+		/* Mask only this source; the other channel and firmware remain enabled. */
 		iowrite32(BIT(i), dev->dma_base + IRQ_CH_EN_CLR);
+		/*
+		 * Save/disable local IRQs, then lock against other CPUs. Process-side code
+		 * uses the same form so this IRQ cannot interrupt it while it owns the lock.
+		 * spin_unlock_irqrestore() restores the previous local IRQ state in flags.
+		 */
 		spin_lock_irqsave(&engine->irq_lock, flags);
 		req = engine->active;
 		if (!req || !req->armed)
 			goto out_unlock;
 
-		/* One owner reads/clears status and preserves it for the waiter. */
+		/* STATUS_RC is read-to-clear; save its result before the waiter can run. */
 		status = ioread32(base + CH_STATUS_RC);
 		count = ioread32(base + CH_COMPLETED) & GENMASK(23, 0);
 		req->irq_status |= status;
@@ -273,6 +320,10 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 			((status & (BIT(1) | BIT(2))) && count >= req->sgt.nents);
 		if (terminal && !req->notified) {
 			req->notified = true;
+			/*
+			 * complete() signals a result, including errors, without sleeping.
+			 * It also works if the IRQ arrives before the caller starts waiting.
+			 */
 			if (status == U32_MAX || (status & CH_ERRORS) ||
 			    !drop_completion(i))
 				complete(&req->finished);
@@ -308,20 +359,27 @@ static int request_run(struct fpgagpu_dev *dev,
 	spin_lock_irqsave(&engine->irq_lock, flags);
 	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
+	/* Drop old latched events before publishing the new IRQ/request association. */
 	ioread32(base + CH_STATUS_RC);
 	engine->active = req;
 	req->armed = true;
+	/* Split the descriptor DMA address into the hardware's low/high registers. */
 	iowrite32(lower_32_bits(req->desc_dma), base + CH_SG_LO);
 	iowrite32(upper_32_bits(req->desc_dma), base + CH_SG_HI);
 	iowrite32(0, base + CH_SG_ADJ);
 	iowrite32(CH_EVENTS, base + CH_IRQ_ENABLE);
 	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_SET);
+	/* Coherent memory still needs ordering: descriptors must precede engine start. */
 	dma_wmb();
 	req->active = true;
 	req->started = true;
 	iowrite32(CH_BUSY | CH_EVENTS, base + CH_CTRL);
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 
+	/*
+	 * Sleep, not a register polling loop. Return >0 on completion, 0 on timeout,
+	 * or <0 on signal. msecs_to_jiffies converts ms to kernel timer ticks.
+	 */
 	waited = wait_for_completion_interruptible_timeout(&req->finished,
 							msecs_to_jiffies(DMA_TIMEOUT_MS));
 	/* Retire the IRQ cookie before any resource can be released/reused. */
@@ -348,11 +406,13 @@ static int request_run(struct fpgagpu_dev *dev,
 
 	/* Only this bounded stop/drain check polls; normal completion is IRQ-only. */
 	stop_ret = stop_channel(dev, cfg);
+	/* An IRQ may still hold req even after masking: wait before detaching/freeing it. */
 	synchronize_irq(dev->irq);
 	spin_lock_irqsave(&engine->irq_lock, flags);
 	engine->active = NULL;
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 	if (stop_ret) {
+		/* DMA may still touch RAM: quarantine retains pins, mappings and descriptors. */
 		engine->faulted = true;
 		engine->quarantined = req;
 		atomic64_inc(&engine->drain_failures);
@@ -381,6 +441,7 @@ int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
 	struct fpgagpu_dma_request *req;
 	int ret;
 
+	/* Subtraction-based bounds checks avoid wrapping address + size on overflow. */
 	if (!param->size || param->size > DMA_MAX_BYTES || !param->host_vaddr ||
 	    param->host_vaddr > (u64)ULONG_MAX - (param->size - 1) ||
 	    param->ddr3_addr >= FPGAGPU_VRAM_TOTAL_SIZE ||
@@ -396,8 +457,13 @@ int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
 		return ret;
 	build_descriptors(req, param->ddr3_addr);
 
-	/* Same engine serializes; independent engines may execute concurrently. */
+	/*
+	 * Same engine serializes; independent engines may execute concurrently.
+	 * Preparation and cleanup stay outside this mutex: each request owns them.
+	 * Waiting callers sleep here; they are not placed on a driver request list.
+	 */
 	if (mutex_lock_interruptible(&engine->lock)) {
+		/* Restart is safe here because this request has not started hardware yet. */
 		ret = -ERESTARTSYS;
 		goto out_release;
 	}

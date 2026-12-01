@@ -5,6 +5,7 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
     struct fpgagpu_context *ctx = file->private_data;
     struct fpgagpu_dev *dev = ctx->dev;
     
+    /* _IOC_* extracts the family/command number encoded in the ioctl value. */
     if (_IOC_TYPE(cmd) != FPGAGPU_IOC_MAGIC && _IOC_TYPE(cmd) != 'V') return -ENOTTY;
     if (_IOC_NR(cmd) > FPGAGPU_IOC_MAXNR) return -ENOTTY;
 
@@ -12,6 +13,11 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
         case fpgagpu_IOC_DMA_TRANSFER: {
             struct fpgagpu_dma_param dma_param;
 
+            /*
+             * arg is a userspace address: __user annotates it for static checking.
+             * copy_from_user returns bytes NOT copied (0 = success), not an errno.
+             * It can fault/sleep, so do this outside spinlocked sections.
+             */
             if (copy_from_user(&dma_param, (struct fpgagpu_dma_param __user *)arg, sizeof(dma_param))) {
                 return -EFAULT;
             }
@@ -29,19 +35,19 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
             if (queue_mode == 0) {
                 u32 head, tail;
 
-                // Protect multiple CPU producer threads from stepping on each other
+                /* Serialize producers of the shared firmware ring, not DMA engines. */
                 spin_lock(&dev->global_lock);
                 
-                // Read head/tail from FPGA BRAM (BAR0)
+                /* Read head/tail from FPGA BRAM (BAR0). */
                 head = ioread32(&dev->ring->head);
                 tail = ioread32(&dev->ring->tail);
                 
                 if ((tail + 1) % QUEUE_SIZE == head) {
                     spin_unlock(&dev->global_lock);
-                    return -EBUSY; // Queue Full
+                    return -EBUSY; /* Queue full: one slot is left empty. */
                 }
                 
-                /* 
+                /*
                  * Build Hardware Task Descriptor (64 bytes)
                  * Direct mapped to PicoRV32's fpgagpu_dispatch_packet
                  */
@@ -56,11 +62,13 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
                 task.dst_dma_addr = user_cmd.dma_dst_addr;
                 task.num_elements = user_cmd.num_elements;
 
-                // Write the 64-byte task directly into BRAM Ring Buffer via CSR MMIO
+                /* Write the task to device BRAM, not ordinary host RAM. */
                 memcpy_toio(&dev->ring->cmds[tail], &task, sizeof(task));
                 
-                // Publish the descriptor before ringing PicoRV32's command
-                // interrupt. Firmware no longer polls ring->tail.
+                /*
+                 * Publish the descriptor before ringing PicoRV32's command
+                 * interrupt. Firmware no longer polls ring->tail.
+                 */
                 iowrite32((tail + 1) % QUEUE_SIZE, &dev->ring->tail);
                 iowrite32(1, dev->csr_base + FPGAGPU_CP_IRQ_OFFSET);
                 
@@ -77,6 +85,11 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
                 u32 tail = ioread32(&dev->ring->tail);
                 long wait_ret;
 
+                /*
+                 * Check head first, then sleep until wakeup/signal/timeout.
+                 * Each wake rechecks the condition; an unrelated DMA IRQ cannot
+                 * make it succeed early. This is not a hardware polling loop.
+                 */
                 wait_ret = wait_event_interruptible_timeout(
                     dev->wait_q,
                     ioread32(&dev->ring->head) == tail,
@@ -97,6 +110,7 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
             struct fpgagpu_version_info info;
             info.major_version = ioread32(dev->csr_base + 0x20008);
             info.minor_version = ioread32(dev->csr_base + 0x2000C);
+            /* Same byte-count convention as copy_from_user, in the other direction. */
             if (copy_to_user((void __user *)arg, &info, sizeof(info)))
                 return -EFAULT;
             break;
@@ -118,7 +132,11 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
             u_code = (u32 __user *)kbin.user_instr_ptr;
             staging = dev->csr_base + fpgagpu_KERNEL_STAGING_OFFSET;
 
-            // Copy instructions word-by-word into BRAM Staging Buffer
+            /*
+             * get_user reads one userspace value; unlike copy_from_user it
+             * returns 0 or a negative errno. Staging is device-wide: the ring
+             * lock below does not serialize concurrent staging writes.
+             */
             for (i = 0; i < kbin.instr_size; i++) {
                 u32 word;
                 if (get_user(word, &u_code[i]))
@@ -147,7 +165,7 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
             iowrite32(1, dev->csr_base + FPGAGPU_CP_IRQ_OFFSET);
             spin_unlock(&dev->global_lock);
 
-            // Completion IRQ is sent after firmware commits ring->head.
+            /* Completion IRQ is sent after firmware commits ring->head. */
             timeout = wait_event_interruptible_timeout(
                 dev->wait_q,
                 ioread32(&dev->ring->head) == target_tail,
@@ -173,6 +191,11 @@ long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     struct fpgagpu_dev *dev = ctx->dev;
     long ret;
 
+    /*
+     * Keep the device's BARs valid for the ENTIRE ioctl, including DMA prepare,
+     * wait and cleanup. Multiple readers may run together; remove needs the
+     * write side. A device reference alone would keep memory, not BARs, alive.
+     */
     if (down_read_interruptible(&dev->io_sem))
         return -ERESTARTSYS;
     if (dev->disconnected)

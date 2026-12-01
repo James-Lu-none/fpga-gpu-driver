@@ -1,12 +1,19 @@
 #include "../include/kmd/fpgagpu_core.h"
 #include <linux/idr.h>
 
+/*
+ * These are kernel callbacks/APIs, not extra system calls. Linux routes a
+ * userspace open()/ioctl()/close() to the callbacks in fpgagpu_fops below.
+ * Callbacks return negative errno on failure; libc reports -1 and sets errno.
+ */
 int queue_mode;
+/* module_param exposes an insmod option/sysfs file; 0444 makes it read-only. */
 module_param(queue_mode, int, 0444);
 MODULE_PARM_DESC(queue_mode, "0: shared firmware queue; other modes unsupported");
 
 struct class *g_fpgagpu_class;
 static dev_t fpgagpu_dev_num;
+/* IDA allocates unique small integers, used here for /dev/fpgagpuN minors. */
 static DEFINE_IDA(fpgagpu_minors);
 
 static ssize_t dma_stats_show(struct device *device,
@@ -15,6 +22,11 @@ static ssize_t dma_stats_show(struct device *device,
 	struct fpgagpu_dev *dev = container_of(device, struct fpgagpu_dev, chardev);
 	struct fpgagpu_dma_engine *h = &dev->dma[0], *c = &dev->dma[1];
 
+	/*
+	 * sysfs_emit() formats a sysfs read. atomic64_read() reads counters that
+	 * IRQ/process code can update concurrently. READ_ONCE() forces one load
+	 * of each flag; it is not a lock. This is not an atomic snapshot of all fields.
+	 */
 	return sysfs_emit(buf,
 		"h2c_irqs=%lld c2h_irqs=%lld h2c_done=%lld c2h_done=%lld "
 		"h2c_timeouts=%lld c2h_timeouts=%lld h2c_errors=%lld c2h_errors=%lld "
@@ -28,14 +40,19 @@ static ssize_t dma_stats_show(struct device *device,
 		READ_ONCE(h->faulted), READ_ONCE(c->faulted),
 		atomic64_read(&dev->live_dma_requests));
 }
+/* Creates dev_attr_dma_stats: reading the file calls dma_stats_show(). */
 static DEVICE_ATTR_RO(dma_stats);
 static struct attribute *fpgagpu_attrs[] = {
 	&dev_attr_dma_stats.attr,
 	NULL,
 };
+/* Builds fpgagpu_groups from fpgagpu_attrs for chardev.groups in probe. */
 ATTRIBUTE_GROUPS(fpgagpu);
 
-/* The cdev parent and open files keep this object alive after PCI unbind. */
+/*
+ * Called when the final chardev reference is dropped, possibly after unbind.
+ * This frees the software object; fpgagpu_release() below closes one session.
+ */
 static void fpgagpu_device_release(struct device *device)
 {
 	struct fpgagpu_dev *dev = container_of(device, struct fpgagpu_dev, chardev);
@@ -47,19 +64,40 @@ static void fpgagpu_device_release(struct device *device)
 
 static int fpgagpu_open(struct inode *inode, struct file *file)
 {
+	/*
+	 * container_of recovers the enclosing object from a pointer to its member:
+	 * addr = (char *)inode->i_cdev - offsetof(struct fpgagpu_dev, cdev).
+	 */
 	struct fpgagpu_dev *dev = container_of(inode->i_cdev, struct fpgagpu_dev, cdev);
 	struct fpgagpu_context *ctx;
 	int ret = 0;
 
+	/*
+	 * Take one software-object reference; this does not keep hardware connected.
+	 * On success, the open file owns this reference until fpgagpu_release().
+	 */
 	get_device(&dev->chardev);
+
+	/*
+	 * Take a read lock against removal's write lock; other readers may coexist.
+	 * "interruptible" means a signal can abort the wait before lock acquisition.
+	 */
 	if (down_read_interruptible(&dev->io_sem)) {
+		/* Linux decides whether to restart open or return EINTR to userspace. */
 		ret = -ERESTARTSYS;
 		goto out_put;
 	}
+
+	/* Under the lock, check whether driver removal has already disconnected it. */
 	if (dev->disconnected) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
+
+	/*
+	 * kzalloc zero-fills the session. GFP_KERNEL allows sleeping to allocate;
+	 * this process-context path may sleep while holding the rw_semaphore.
+	 */
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx) {
 		ret = -ENOMEM;
@@ -67,16 +105,28 @@ static int fpgagpu_open(struct inode *inode, struct file *file)
 	}
 	ctx->dev = dev;
 	init_waitqueue_head(&ctx->wait_q);
+
+	/*
+	 * Protect the short list update against other opens/releases; do not sleep.
+	 * list_node embeds the list links in ctx; list_add_tail does not allocate.
+	 * ctx_lock is currently used only in process context, not by the IRQ handler.
+	 */
 	spin_lock(&dev->ctx_lock);
 	list_add_tail(&ctx->list_node, &dev->ctx_list);
 	spin_unlock(&dev->ctx_lock);
+
+	/* Save the session on struct file for later ioctl/release callbacks. */
 	file->private_data = ctx;
+
+	/* Release our read lock; other readers/references may still exist. */
 	up_read(&dev->io_sem);
 	return 0;
 
 out_unlock:
+	/* Error labels unwind only resources this path actually acquired. */
 	up_read(&dev->io_sem);
 out_put:
+	/* Drop the reference acquired above because open did not succeed. */
 	put_device(&dev->chardev);
 	return ret;
 }
@@ -86,15 +136,18 @@ static int fpgagpu_release(struct inode *inode, struct file *file)
 	struct fpgagpu_context *ctx = file->private_data;
 	struct fpgagpu_dev *dev = ctx->dev;
 
+	/* release runs on the final file reference, not every close of a dup() fd. */
 	spin_lock(&dev->ctx_lock);
 	list_del(&ctx->list_node);
 	spin_unlock(&dev->ctx_lock);
 	kfree(ctx);
+	/* May invoke fpgagpu_device_release(); no BAR access is needed here. */
 	put_device(&dev->chardev);
 	return 0;
 }
 
 static const struct file_operations fpgagpu_fops = {
+	/* Keep module code loaded while files use it. "unlocked" ioctl needs our locks. */
 	.owner = THIS_MODULE,
 	.open = fpgagpu_open,
 	.release = fpgagpu_release,
@@ -110,6 +163,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	if (queue_mode)
 		return -EOPNOTSUPP;
+	/* Enable PCI memory access, then reserve BAR resources against other drivers. */
 	ret = pci_enable_device_mem(pdev);
 	if (ret)
 		return ret;
@@ -119,9 +173,11 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	/* Do not revive an engine left running by an earlier failed binding. */
 	pci_clear_master(pdev);
+	/* Device DMA addresses must fit 32 bits; DMA API supplies suitable mappings. */
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		goto out_regions;
+	/* Allocate one MSI vector, shared by both DMA channels and firmware events. */
 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
 	if (ret < 0)
 		goto out_regions;
@@ -139,6 +195,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&dev->ctx_lock);
 	INIT_LIST_HEAD(&dev->ctx_list);
 	init_waitqueue_head(&dev->wait_q);
+	/* Starts the device reference count; unwind with put_device(), not kfree(). */
 	device_initialize(&dev->chardev);
 	dev->chardev.release = fpgagpu_device_release;
 	dev->chardev.class = g_fpgagpu_class;
@@ -150,6 +207,10 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		ret = -ENODEV;
 		goto out_device;
 	}
+	/*
+	 * __iomem marks hardware mappings for static checking, not normal RAM.
+	 * Use ioread32/iowrite32 or memcpy_toio rather than plain pointer accesses.
+	 */
 	dev->csr_base = pci_ioremap_bar(pdev, 0);
 	if (!dev->csr_base) {
 		ret = -ENOMEM;
@@ -160,6 +221,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		ret = -ENOMEM;
 		goto out_csr;
 	}
+	/* Vector index 0 maps to a Linux IRQ number; these are different namespaces. */
 	dev->irq = pci_irq_vector(pdev, 0);
 	if (dev->irq < 0) {
 		ret = dev->irq;
@@ -181,8 +243,9 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		ret = -EBUSY;
 		goto out_dma;
 	}
-	/* Firmware owns head; do not reset its indices during a rebind. */
+	/* Firmware owns head; keep its indices. Bus mastering allows DMA to host RAM. */
 	pci_set_master(pdev);
+	/* Linux passes dev as the handler's dev_id, also used to identify free_irq(). */
 	ret = request_irq(dev->irq, fpgagpu_irq_handler, 0, "fpgagpu", dev);
 	if (ret)
 		goto out_master;
@@ -193,16 +256,19 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		ret = dev->minor;
 		goto out_irq;
 	}
+	/* dev_t combines a major (driver number) and minor (this device's number). */
 	dev->chardev.devt = MKDEV(MAJOR(fpgagpu_dev_num), dev->minor);
 	ret = dev_set_name(&dev->chardev, "fpgagpu%d", dev->minor);
 	if (ret)
 		goto out_irq;
 	cdev_init(&dev->cdev, &fpgagpu_fops);
 	dev->cdev.owner = THIS_MODULE;
+	/* Publishes the character device and ties cdev lifetime to chardev. */
 	ret = cdev_device_add(&dev->cdev, &dev->chardev);
 	if (ret)
 		goto out_irq;
 
+	/* Store our software object for remove(); publish ready only after setup. */
 	pci_set_drvdata(pdev, dev);
 	down_write(&dev->io_sem);
 	dev->disconnected = false;
@@ -211,6 +277,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	return 0;
 
 out_irq:
+	/* Unwind in reverse acquisition order; each failure jumps to its owned stage. */
 	fpgagpu_irq_disable(dev);
 	free_irq(dev->irq, dev);
 out_master:
@@ -234,11 +301,14 @@ static void fpgagpu_remove(struct pci_dev *pdev)
 {
 	struct fpgagpu_dev *dev = pci_get_drvdata(pdev);
 
+	/* Stop new opens; existing files can still hold the software object alive. */
 	cdev_device_del(&dev->cdev, &dev->chardev);
+	/* Wait for all ioctl readers, then block BAR access for the whole teardown. */
 	down_write(&dev->io_sem);
 	dev->disconnected = true;
 	wake_up_interruptible(&dev->wait_q);
 	fpgagpu_irq_disable(dev);
+	/* Masking prevents new device events; synchronize_irq waits for running ISRs. */
 	synchronize_irq(dev->irq);
 	fpgagpu_dma_shutdown(dev);
 	pci_clear_master(pdev);
@@ -250,6 +320,7 @@ static void fpgagpu_remove(struct pci_dev *pdev)
 	pci_release_regions(pdev);
 	pci_disable_device(pdev);
 	pci_set_drvdata(pdev, NULL);
+	/* Open files retain their references; their later ioctls see disconnected. */
 	put_device(&dev->chardev);
 }
 
@@ -257,6 +328,7 @@ static const struct pci_device_id fpgagpu_pci_id_table[] = {
 	{ PCI_DEVICE(0x10ee, 0x7021) },
 	{ }
 };
+/* Export supported PCI IDs so module loading tools can match this driver. */
 MODULE_DEVICE_TABLE(pci, fpgagpu_pci_id_table);
 
 static struct pci_driver fpgagpu_pci_driver = {
@@ -266,6 +338,7 @@ static struct pci_driver fpgagpu_pci_driver = {
 	.remove = fpgagpu_remove,
 };
 
+/* __init code may be discarded after module initialization succeeds. */
 static int __init fpgagpu_core_init(void)
 {
 	int ret;
@@ -274,6 +347,7 @@ static int __init fpgagpu_core_init(void)
 	if (ret)
 		return ret;
 	g_fpgagpu_class = class_create("fpgagpu_class");
+	/* Some APIs encode an errno in a pointer: IS_ERR tests it, PTR_ERR extracts it. */
 	if (IS_ERR(g_fpgagpu_class)) {
 		ret = PTR_ERR(g_fpgagpu_class);
 		goto out_region;
@@ -289,6 +363,7 @@ out_region:
 	return ret;
 }
 
+/* Unregister PCI first so remove() finishes before shared class/IDs disappear. */
 static void __exit fpgagpu_core_exit(void)
 {
 	pci_unregister_driver(&fpgagpu_pci_driver);
@@ -296,6 +371,7 @@ static void __exit fpgagpu_core_exit(void)
 	unregister_chrdev_region(fpgagpu_dev_num, MAX_FPGAGPU_DEVICES);
 	ida_destroy(&fpgagpu_minors);
 }
+/* Register module load/unload entry points; probe/remove run per matched device. */
 module_init(fpgagpu_core_init);
 module_exit(fpgagpu_core_exit);
 MODULE_LICENSE("GPL");
