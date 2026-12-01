@@ -9,6 +9,31 @@ struct class *g_fpgagpu_class;
 static dev_t fpgagpu_dev_num;
 static DEFINE_IDA(fpgagpu_minors);
 
+static ssize_t dma_stats_show(struct device *device,
+			      struct device_attribute *attr, char *buf)
+{
+	struct fpgagpu_dev *dev = container_of(device, struct fpgagpu_dev, chardev);
+	struct fpgagpu_dma_engine *h = &dev->dma[0], *c = &dev->dma[1];
+
+	return sysfs_emit(buf,
+		"h2c_irqs=%lld c2h_irqs=%lld h2c_done=%lld c2h_done=%lld "
+		"h2c_timeouts=%lld c2h_timeouts=%lld h2c_errors=%lld c2h_errors=%lld "
+		"h2c_drain_failures=%lld c2h_drain_failures=%lld "
+		"h2c_faulted=%u c2h_faulted=%u\n",
+		atomic64_read(&h->irqs), atomic64_read(&c->irqs),
+		atomic64_read(&h->done), atomic64_read(&c->done),
+		atomic64_read(&h->timeouts), atomic64_read(&c->timeouts),
+		atomic64_read(&h->errors), atomic64_read(&c->errors),
+		atomic64_read(&h->drain_failures), atomic64_read(&c->drain_failures),
+		READ_ONCE(h->faulted), READ_ONCE(c->faulted));
+}
+static DEVICE_ATTR_RO(dma_stats);
+static struct attribute *fpgagpu_attrs[] = {
+	&dev_attr_dma_stats.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(fpgagpu);
+
 /* The cdev parent and open files keep this object alive after PCI unbind. */
 static void fpgagpu_device_release(struct device *device)
 {
@@ -117,6 +142,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dev->chardev.release = fpgagpu_device_release;
 	dev->chardev.class = g_fpgagpu_class;
 	dev->chardev.parent = &pdev->dev;
+	dev->chardev.groups = fpgagpu_groups;
 
 	if (pci_resource_len(pdev, 0) < FPGAGPU_CP_IRQ_OFFSET + 0x10 ||
 	    pci_resource_len(pdev, 1) < 0x10000) {
@@ -159,6 +185,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = request_irq(dev->irq, fpgagpu_irq_handler, 0, "fpgagpu", dev);
 	if (ret)
 		goto out_master;
+	fpgagpu_irq_enable(dev);
 
 	dev->minor = ida_alloc_max(&fpgagpu_minors, MAX_FPGAGPU_DEVICES - 1, GFP_KERNEL);
 	if (dev->minor < 0) {
@@ -183,6 +210,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	return 0;
 
 out_irq:
+	fpgagpu_irq_disable(dev);
 	free_irq(dev->irq, dev);
 out_master:
 	pci_clear_master(pdev);
@@ -209,6 +237,8 @@ static void fpgagpu_remove(struct pci_dev *pdev)
 	down_write(&dev->io_sem);
 	dev->disconnected = true;
 	wake_up_interruptible(&dev->wait_q);
+	fpgagpu_irq_disable(dev);
+	synchronize_irq(dev->irq);
 	fpgagpu_dma_shutdown(dev);
 	pci_clear_master(pdev);
 	free_irq(dev->irq, dev);

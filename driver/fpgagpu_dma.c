@@ -18,6 +18,16 @@
 #define CH_SG_ADJ     0x4088
 #define CH_BUSY       BIT(0)
 #define CH_ERRORS     (BIT(3) | BIT(4) | GENMASK(23, 9))
+#define CH_EVENTS     (CH_ERRORS | BIT(1) | BIT(2))
+#define IRQ_USER_EN_SET 0x2008
+#define IRQ_USER_EN_CLR 0x200c
+#define IRQ_CH_EN_SET   0x2014
+#define IRQ_CH_EN_CLR   0x2018
+
+/* Test-only, one-shot suppression of the next H2C/C2H completion wakeup. */
+static unsigned int irq_drop_mask;
+module_param(irq_drop_mask, uint, 0600);
+MODULE_PARM_DESC(irq_drop_mask, "Test only: bit 0/1 drops the next H2C/C2H completion wakeup");
 
 struct fpgagpu_dma_config {
 	unsigned int index;
@@ -46,6 +56,11 @@ struct fpgagpu_dma_request {
 	size_t desc_bytes;
 	bool started;
 	bool active; /* Cleared only by a fresh, valid busy=0 status after stop. */
+	struct completion finished;
+	bool armed;
+	bool notified;
+	u32 irq_status;
+	u32 completed;
 };
 
 static const struct fpgagpu_dma_config *select_channel(u32 direction)
@@ -102,6 +117,7 @@ static int request_prepare(struct fpgagpu_dev *dev,
 		return -ENOMEM;
 	req->pdev = pci_dev_get(dev->pci_dev);
 	req->direction = cfg->direction;
+	init_completion(&req->finished);
 	req->pages = kvmalloc_array(nr_pages, sizeof(*req->pages), GFP_KERNEL);
 	if (!req->pages) {
 		ret = -ENOMEM;
@@ -160,7 +176,7 @@ static void build_descriptors(struct fpgagpu_dma_request *req, u64 vram)
 		if (i + 1 < req->sgt.nents)
 			next = req->desc_dma + (i + 1) * sizeof(*req->descs);
 		else
-			control |= XDMA_DESC_STOP;
+			control |= XDMA_DESC_STOP | BIT(1); /* COMPLETE on final descriptor */
 
 		req->descs[i].control = cpu_to_le32(control);
 		req->descs[i].bytes = cpu_to_le32(bytes);
@@ -190,14 +206,91 @@ static int stop_channel(struct fpgagpu_dev *dev,
 	return status == U32_MAX ? -ENODEV : 0;
 }
 
-/* Caller owns the physical engine until completion and stop confirmation. */
+/* A dropped wakeup tests recovery without corrupting hardware descriptors. */
+static bool drop_completion(unsigned int index)
+{
+	unsigned int old = READ_ONCE(irq_drop_mask);
+
+	while (old & BIT(index)) {
+		unsigned int seen = cmpxchg(&irq_drop_mask, old, old & ~BIT(index));
+
+		if (seen == old)
+			return true;
+		old = seen;
+	}
+	return false;
+}
+
+void fpgagpu_irq_disable(struct fpgagpu_dev *dev)
+{
+	iowrite32(~0U, dev->dma_base + IRQ_CH_EN_CLR);
+	iowrite32(~0U, dev->dma_base + IRQ_USER_EN_CLR);
+	ioread32(dev->dma_base + 0x2040); /* Flush posted masks. */
+}
+
+void fpgagpu_irq_enable(struct fpgagpu_dev *dev)
+{
+	/* All user/channel sources route to the one allocated MSI vector. */
+	iowrite32(0, dev->dma_base + 0x2080);
+	iowrite32(0, dev->dma_base + 0x20a0);
+	iowrite32(BIT(0), dev->dma_base + IRQ_USER_EN_SET);
+	ioread32(dev->dma_base + 0x2040);
+}
+
+/* Hard IRQ context: never take the sleeping channel mutex. */
+void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
+		const struct fpgagpu_dma_config *cfg = &dma_configs[i];
+		struct fpgagpu_dma_engine *engine = &dev->dma[i];
+		struct fpgagpu_dma_request *req;
+		void __iomem *base = dev->dma_base + cfg->base;
+		unsigned long flags;
+		u32 status, count;
+		bool terminal;
+
+		if (!(sources & BIT(i)))
+			continue;
+		iowrite32(BIT(i), dev->dma_base + IRQ_CH_EN_CLR);
+		spin_lock_irqsave(&engine->irq_lock, flags);
+		req = engine->active;
+		if (!req || !req->armed)
+			goto out_unlock;
+
+		/* One owner reads/clears status and preserves it for the waiter. */
+		status = ioread32(base + CH_STATUS_RC);
+		count = ioread32(base + CH_COMPLETED) & GENMASK(23, 0);
+		req->irq_status |= status;
+		req->completed = count;
+		atomic64_inc(&engine->irqs);
+		terminal = status == U32_MAX || (status & CH_ERRORS) ||
+			((status & (BIT(1) | BIT(2))) && count >= req->sgt.nents);
+		if (terminal && !req->notified) {
+			req->notified = true;
+			if (status == U32_MAX || (status & CH_ERRORS) ||
+			    !drop_completion(i))
+				complete(&req->finished);
+		}
+		/* Terminal events stay masked until the process retires the request. */
+		if (!req->notified)
+			iowrite32(BIT(i), dev->dma_base + IRQ_CH_EN_SET);
+out_unlock:
+		spin_unlock_irqrestore(&engine->irq_lock, flags);
+	}
+}
+
+/* Caller owns the physical engine until IRQ completion and stop confirmation. */
 static int request_run(struct fpgagpu_dev *dev,
 			const struct fpgagpu_dma_config *cfg,
 			struct fpgagpu_dma_request *req)
 {
 	struct fpgagpu_dma_engine *engine = &dev->dma[cfg->index];
 	void __iomem *base = dev->dma_base + cfg->base;
-	u32 status;
+	unsigned long flags;
+	u32 status, count, irq_status;
+	long waited;
 	int ret, stop_ret;
 
 	if (engine->faulted)
@@ -208,40 +301,70 @@ static int request_run(struct fpgagpu_dev *dev,
 	if (status & CH_BUSY)
 		return -EBUSY;
 
-	/* Firmware MSI is separate; these DMA channels are polled. */
+	spin_lock_irqsave(&engine->irq_lock, flags);
+	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
 	ioread32(base + CH_STATUS_RC);
+	engine->active = req;
+	req->armed = true;
 	iowrite32(lower_32_bits(req->desc_dma), base + CH_SG_LO);
 	iowrite32(upper_32_bits(req->desc_dma), base + CH_SG_HI);
 	iowrite32(0, base + CH_SG_ADJ);
+	iowrite32(CH_EVENTS, base + CH_IRQ_ENABLE);
+	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_SET);
 	dma_wmb();
 	req->active = true;
 	req->started = true;
-	iowrite32(CH_BUSY | CH_ERRORS, base + CH_CTRL);
+	iowrite32(CH_BUSY | CH_EVENTS, base + CH_CTRL);
+	spin_unlock_irqrestore(&engine->irq_lock, flags);
 
-	ret = read_poll_timeout(ioread32, status,
-		status == U32_MAX || (status & CH_ERRORS) ||
-		signal_pending(current) ||
-		(!(status & CH_BUSY) &&
-		 (ioread32(base + CH_COMPLETED) & GENMASK(23, 0)) >= req->sgt.nents),
-		50, DMA_TIMEOUT_US, false, base + CH_STATUS);
-	if (status == U32_MAX)
-		ret = -ENODEV;
-	else if (status & CH_ERRORS)
+	waited = wait_for_completion_interruptible_timeout(&req->finished,
+							msecs_to_jiffies(5000));
+	/* Retire the IRQ cookie before any resource can be released/reused. */
+	spin_lock_irqsave(&engine->irq_lock, flags);
+	req->armed = false;
+	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_CLR);
+	iowrite32(0, base + CH_IRQ_ENABLE);
+	irq_status = req->irq_status;
+	count = req->completed;
+	spin_unlock_irqrestore(&engine->irq_lock, flags);
+
+	if (!waited) {
+		atomic64_inc(&engine->timeouts);
+		ret = -ETIMEDOUT;
+		dev_warn(&dev->pci_dev->dev, "DMA channel %u IRQ timeout\n", cfg->index);
+	} else if (waited < 0) {
+		ret = -EINTR; /* Hardware started: never automatically replay the ioctl. */
+	} else if (irq_status == U32_MAX || (irq_status & CH_ERRORS) ||
+		   count < req->sgt.nents) {
 		ret = -EIO;
-	else if (signal_pending(current))
-		ret = -EINTR; /* Hardware started: do not automatically restart the ioctl. */
+	} else {
+		ret = 0;
+	}
 
+	/* Only this bounded stop/drain check polls; normal completion is IRQ-only. */
 	stop_ret = stop_channel(dev, cfg);
+	synchronize_irq(dev->irq);
+	spin_lock_irqsave(&engine->irq_lock, flags);
+	engine->active = NULL;
+	spin_unlock_irqrestore(&engine->irq_lock, flags);
 	if (stop_ret) {
 		engine->faulted = true;
 		engine->quarantined = req;
+		atomic64_inc(&engine->drain_failures);
 		dev_err(&dev->pci_dev->dev,
-			"DMA channel %u did not stop; request retained until recovery\n",
+			"DMA channel %u did not drain; retaining request until recovery\n",
 			cfg->index);
 		return -EIO;
 	}
 	req->active = false;
+	status = ioread32(base + CH_STATUS);
+	if (status == U32_MAX || (status & CH_ERRORS))
+		ret = -EIO;
+	if (!ret)
+		atomic64_inc(&engine->done);
+	else if (ret != -ETIMEDOUT && ret != -EINTR)
+		atomic64_inc(&engine->errors);
 	return ret;
 }
 
@@ -291,8 +414,11 @@ int fpgagpu_dma_init(struct fpgagpu_dev *dev)
 	unsigned int i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(dma_configs); i++)
+	fpgagpu_irq_disable(dev);
+	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
 		mutex_init(&dev->dma[i].lock);
+		spin_lock_init(&dev->dma[i].irq_lock);
+	}
 	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
 		iowrite32(0, dev->dma_base + dma_configs[i].base + CH_IRQ_ENABLE);
 		ret = stop_channel(dev, &dma_configs[i]);
@@ -307,6 +433,7 @@ void fpgagpu_dma_shutdown(struct fpgagpu_dev *dev)
 {
 	unsigned int i;
 
+	fpgagpu_irq_disable(dev);
 	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
 		struct fpgagpu_dma_request *req = dev->dma[i].quarantined;
 		int ret = stop_channel(dev, &dma_configs[i]);

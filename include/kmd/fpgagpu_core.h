@@ -20,6 +20,7 @@
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
 #include <linux/rwsem.h>
+#include <linux/completion.h>
 #include "../uapi/fpgagpu_ioctl.h"
 
 #define FPGAGPU_VRAM_TOTAL_SIZE       (1024ULL * 1024ULL * 1024ULL) // 1GB DDR3
@@ -116,8 +117,15 @@ struct fpgagpu_dma_request;
 /* One owner per physical engine, from programming through confirmed stop. */
 struct fpgagpu_dma_engine {
     struct mutex lock;
+    spinlock_t irq_lock;
+    struct fpgagpu_dma_request *active;
     bool faulted;
     struct fpgagpu_dma_request *quarantined;
+    atomic64_t irqs;
+    atomic64_t done;
+    atomic64_t timeouts;
+    atomic64_t errors;
+    atomic64_t drain_failures;
 };
 
 struct fpgagpu_dev {
@@ -154,6 +162,9 @@ long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int fpgagpu_dma_transfer(struct fpgagpu_dev *dev, const struct fpgagpu_dma_param *dma_param);
 int fpgagpu_dma_init(struct fpgagpu_dev *dev);
 void fpgagpu_dma_shutdown(struct fpgagpu_dev *dev);
+void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources);
+void fpgagpu_irq_enable(struct fpgagpu_dev *dev);
+void fpgagpu_irq_disable(struct fpgagpu_dev *dev);
 int fpgagpu_mmap(struct file *file, struct vm_area_struct *vma);
 void fpgagpu_hw_work_func(struct work_struct *work);
 irqreturn_t fpgagpu_irq_handler(int irq, void *dev_id);
