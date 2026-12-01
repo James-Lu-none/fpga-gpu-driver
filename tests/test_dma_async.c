@@ -1,11 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include "../include/uapi/fpgagpu_ioctl.h"
 
@@ -112,7 +115,80 @@ out:
     return failed;
 }
 
+static int set_drop(unsigned mask)
+{
+    FILE *file = fopen("/sys/module/fpgagpu_driver/parameters/irq_drop_mask", "w");
+    if (!file) return -1;
+    int ret = fprintf(file, "%u\n", mask) < 0 ? -1 : 0;
+    if (fclose(file)) ret = -1;
+    return ret;
+}
+
+static void reset_drop(void) { (void)set_drop(0); }
+static volatile sig_atomic_t signal_seen;
+static void on_signal(int signal) { (void)signal; signal_seen = 1; }
+static void *send_signal(void *opaque)
+{
+    struct timespec delay = {.tv_nsec = 20000000};
+    nanosleep(&delay, NULL);
+    return (void *)(intptr_t)pthread_kill(*(pthread_t *)opaque, SIGUSR1);
+}
+
+static int recovery_test(void)
+{
+    int fd = -1, failed = 1, status;
+    uint8_t *tx = NULL, *rx = NULL;
+    REQUIRE(!posix_memalign((void **)&tx, 4096, BYTES));
+    REQUIRE(!posix_memalign((void **)&rx, 4096, BYTES));
+    memset(tx, 0x6b, BYTES);
+    memset(rx, 0, BYTES);
+    fd = open(DEVICE, O_RDWR);
+    REQUIRE(fd >= 0 && !set_drop(1));
+    REQUIRE(!submit(fd, 1, 0, ADDRESS, tx, BYTES));
+    REQUIRE(!submit(fd, 2, 0, ADDRESS + BYTES, tx, BYTES));
+    REQUIRE(wait_result(fd, 2, 0, &status) == -EAGAIN);
+    REQUIRE(wait_result(fd, 1, 1, &status) == -ETIMEDOUT);
+
+    struct sigaction action = {.sa_handler = on_signal}, previous;
+    REQUIRE(!sigemptyset(&action.sa_mask));
+    REQUIRE(!sigaction(SIGUSR1, &action, &previous));
+    pthread_t target = pthread_self(), sender;
+    int error = pthread_create(&sender, NULL, send_signal, &target);
+    if (error) {
+        sigaction(SIGUSR1, &previous, NULL);
+        goto out;
+    }
+    int waited = wait_result(fd, 1, 30000, &status);
+    void *signal_error;
+    pthread_join(sender, &signal_error);
+    sigaction(SIGUSR1, &previous, NULL);
+    REQUIRE(waited == -EINTR && signal_seen && !(intptr_t)signal_error);
+    /* WAIT interruptions did not cancel the transfer or consume either ID. */
+    REQUIRE(!wait_result(fd, 1, 30000, &status) && status == -ETIMEDOUT);
+    REQUIRE(!wait_result(fd, 2, 30000, &status) && !status);
+    REQUIRE(!sync_dma(fd, 1, ADDRESS + BYTES, rx, BYTES));
+    REQUIRE(!memcmp(tx, rx, BYTES) && !check_idle());
+    puts("PASS: WAIT retry/signal, IRQ timeout result and next queued transfer");
+
+    REQUIRE(!set_drop(1));
+    REQUIRE(!submit(fd, 3, 0, ADDRESS, tx, BYTES));
+    REQUIRE(!submit(fd, 4, 0, ADDRESS + BYTES, tx, BYTES));
+    REQUIRE(wait_result(fd, 3, 1, &status) == -ETIMEDOUT);
+    close(fd);
+    fd = -1;
+    REQUIRE(!set_drop(0) && !check_idle());
+    puts("PASS: close drains/cancels outstanding requests before freeing buffers");
+    failed = 0;
+out:
+    if (fd >= 0) close(fd);
+    reset_drop();
+    free(tx);
+    free(rx);
+    return failed;
+}
+
 int main(void)
 {
-    return batch_test();
+    atexit(reset_drop);
+    return batch_test() || recovery_test();
 }
