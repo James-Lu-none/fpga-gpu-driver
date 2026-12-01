@@ -223,8 +223,46 @@ out:
     return failed;
 }
 
+static int device_budget_test(int byte_limit)
+{
+    int fds[5] = {-1, -1, -1, -1, -1}, failed = 1, status;
+    void *buffer = NULL;
+    size_t bytes = byte_limit ? 8 * 1024 * 1024 : 4096;
+    unsigned jobs = byte_limit ? 4 : SLOTS;
+    REQUIRE(!posix_memalign(&buffer, 4096, bytes));
+    memset(buffer, 0x81, bytes);
+    for (unsigned i = 0; i < 5; ++i) {
+        fds[i] = open(DEVICE, O_RDWR);
+        REQUIRE(fds[i] >= 0);
+    }
+    /* Four contexts exhaust either 64 results or 128 MiB of reservations. */
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned j = 1; j <= jobs; ++j)
+            REQUIRE(!submit(fds[i], j, 0, ADDRESS, buffer, bytes));
+        if (byte_limit)
+            REQUIRE(submit(fds[i], 1000, 0, ADDRESS, buffer, 4096) == -EAGAIN);
+    }
+    REQUIRE(submit(fds[4], 1, 0, ADDRESS, buffer, bytes) == -EAGAIN);
+    REQUIRE(!wait_result(fds[0], 1, 30000, &status) && !status);
+    REQUIRE(!submit(fds[4], 1, 0, ADDRESS, buffer, bytes));
+    for (unsigned i = 0; i < 5; ++i) {
+        close(fds[i]);
+        fds[i] = -1;
+    }
+    REQUIRE(!check_idle());
+    printf("PASS: device-wide %s budget and capacity recovered after reaping\n",
+           byte_limit ? "byte" : "request-count");
+    failed = 0;
+out:
+    for (unsigned i = 0; i < 5; ++i)
+        if (fds[i] >= 0) close(fds[i]);
+    free(buffer);
+    return failed;
+}
+
 int main(void)
 {
     atexit(reset_drop);
-    return batch_test() || recovery_test() || copyout_test();
+    return batch_test() || recovery_test() || copyout_test() ||
+           device_budget_test(0) || device_budget_test(1);
 }
