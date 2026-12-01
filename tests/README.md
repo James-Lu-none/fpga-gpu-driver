@@ -74,7 +74,10 @@ After firmware and the module are loaded, on an otherwise idle board:
 
 ```sh
 make -C tests benchmark_dma
-sudo tests/benchmark_dma --iterations 32 --warmup 4 --csv /tmp/dma-benchmark.csv
+sudo tests/benchmark_dma --iterations 32 --warmup 4 --csv /tmp/dma-benchmark-sync.csv
+sudo tests/benchmark_dma --async --depth 1 --csv /tmp/dma-benchmark-async-depth1.csv
+sudo tests/benchmark_dma --async --depth 4 --csv /tmp/dma-benchmark-async-depth4.csv
+python3 tests/compare_dma_benchmark.py /tmp
 ```
 
 The benchmark runs 20 cases: 4 KiB, 64 KiB, 1 MiB and 8 MiB transfers, each with
@@ -83,6 +86,10 @@ Each worker uses an independent `open()` context and host buffers. The two VRAM
 ranges start at `0x28000000` and `0x2a000000`, each using up to 8 MiB. These
 ranges are overwritten. Workers start through a shared gate; this creates
 concurrent callers but does not guarantee hardware overlap or demonstrate fairness.
+CI runs all three modes, giving 60 cases under the same driver/kernel/bitstream.
+Depth 1 measures the async interface's overhead; depth 4 permits preparation and
+execution to overlap. Each in-flight slot has its own host buffer. Actual depth
+is capped by the iteration count and the context's 32 MiB reservation limit.
 
 RAM is pre-touched and each worker warms up before measurement. C2H data is
 preloaded. Payload verification and H2C readback run after measurement. Any DMA,
@@ -94,25 +101,35 @@ CSV columns:
 
 | Columns | Meaning |
 | --- | --- |
+| `mode`, `queue_depth` | Sync or async interface, and actual per-worker in-flight limit |
 | `case`, `bytes`, `workers`, `iterations`, `operations` | Workload and sample count; iterations are per worker |
 | `wall_ms` | Earliest worker start through latest worker end |
 | `process_cpu_ms` | Process CPU time around gate release and joins, including both worker threads |
 | `mib_per_s` | Aggregate transferred bytes / wall time, in MiB/s |
-| `latency_p50_us`, `latency_p95_us` | Nearest-rank percentiles, pooling all workers' ioctl samples |
+| `latency_p50_us`, `latency_p95_us` | Nearest-rank percentiles pooling all workers; sync ioctl or async submit-to-reap samples |
 | `h2c_irqs`, `c2h_irqs` | IRQ counter changes during measurement |
 | `h2c_done`, `c2h_done` | Successfully completed transfers during measurement |
 | `live_requests` | Must be zero after workers finish |
 
-Latency measures the complete synchronous ioctl: page pinning, SG/DMA mapping,
+Sync latency measures the complete synchronous ioctl: page pinning, SG/DMA mapping,
 descriptor allocation, channel contention, IRQ waiting, stop/drain and cleanup.
-It is not raw PCIe latency. CPU time is process accounting, not whole-machine CPU
-usage or a complete measure of interrupt overhead. Duplex bandwidth sums H2C and
+Async latency begins before submission and ends after WAIT reaps the result,
+including queueing and the caller's result-collection delay. These measure
+different interfaces, not raw PCIe latency. CPU time is process accounting,
+not whole-machine CPU usage or a complete measure of interrupt overhead; async
+kernel-worker CPU is excluded, so lower process CPU is not proof of lower total
+CPU cost. Duplex bandwidth sums H2C and
 C2H bytes; it is not directly comparable to one-direction bandwidth. Tail latency
 with only 32 samples per worker is indicative; use more iterations for analysis.
 
 CI records performance without a fixed speed threshold. Functional correctness
 is a gate; performance comparisons need repeated runs on the same board, PCIe
 link configuration, kernel and workload. Reports in `dut-results.tar.gz` include
-`benchmark_dma.log`, `dma-benchmark.csv`, `dma-benchmark-environment.json` and DMA
-stats. The parent CI artifact also records the deployed driver/firmware/compiler
-commit IDs.
+`benchmark_dma-*.log`, three `dma-benchmark-*.csv` files, environment metadata and
+DMA stats. `dma-benchmark-comparison.csv` and `.md` compare throughput without a
+speed gate. The parent CI artifact also records deployed component commit IDs.
+The pure host-side comparison parser tests can run without a board:
+
+```sh
+python3 -m unittest discover -s tests -p test_compare_dma_benchmark.py
+```

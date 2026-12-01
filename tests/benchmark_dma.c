@@ -20,7 +20,7 @@
 enum counter { IRQS, DONE, TIMEOUTS, ERRORS, DRAINS, FAULTED, COUNTERS };
 struct stats {
     uint64_t channel[2][COUNTERS];
-    uint64_t live;
+    uint64_t live, async_jobs, async_bytes;
 };
 
 struct gate {
@@ -78,14 +78,18 @@ static int read_stats(struct stats *s)
                 goto malformed;
         }
     }
-    char *end;
-    const char *value = strstr(text, "live_requests=");
-    if (!value) goto malformed;
-    value += strlen("live_requests=");
-    errno = 0;
-    s->live = strtoull(value, &end, 10);
-    if (errno || end == value || (*end && *end != ' ' && *end != '\n'))
-        goto malformed;
+    const char *keys[] = {"live_requests=", "async_jobs=", "async_bytes="};
+    uint64_t *values[] = {&s->live, &s->async_jobs, &s->async_bytes};
+    for (unsigned i = 0; i < 3; ++i) {
+        char *end;
+        const char *value = strstr(text, keys[i]);
+        if (!value) goto malformed;
+        value += strlen(keys[i]);
+        errno = 0;
+        *values[i] = strtoull(value, &end, 10);
+        if (errno || end == value || (*end && *end != ' ' && *end != '\n'))
+            goto malformed;
+    }
     return 0;
 malformed:
     fprintf(stderr, "FAIL: missing or invalid DMA stats: %s", text);
@@ -201,7 +205,8 @@ static int compare_ns(const void *a, const void *b)
 static int check_stats(const struct stats *before, const struct stats *after,
                        const uint64_t expected[2])
 {
-    if (before->live || after->live) {
+    if (before->live || after->live || before->async_jobs || after->async_jobs ||
+        before->async_bytes || after->async_bytes) {
         fprintf(stderr, "FAIL: DMA requests remain allocated before/after case\n");
         return -1;
     }
