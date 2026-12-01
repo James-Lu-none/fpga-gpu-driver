@@ -31,14 +31,16 @@ static ssize_t dma_stats_show(struct device *device,
 		"h2c_irqs=%lld c2h_irqs=%lld h2c_done=%lld c2h_done=%lld "
 		"h2c_timeouts=%lld c2h_timeouts=%lld h2c_errors=%lld c2h_errors=%lld "
 		"h2c_drain_failures=%lld c2h_drain_failures=%lld "
-		"h2c_faulted=%u c2h_faulted=%u live_requests=%lld\n",
+		"h2c_faulted=%u c2h_faulted=%u live_requests=%lld "
+		"async_jobs=%u async_bytes=%llu\n",
 		atomic64_read(&h->irqs), atomic64_read(&c->irqs),
 		atomic64_read(&h->done), atomic64_read(&c->done),
 		atomic64_read(&h->timeouts), atomic64_read(&c->timeouts),
 		atomic64_read(&h->errors), atomic64_read(&c->errors),
 		atomic64_read(&h->drain_failures), atomic64_read(&c->drain_failures),
 		READ_ONCE(h->faulted), READ_ONCE(c->faulted),
-		atomic64_read(&dev->live_dma_requests));
+		atomic64_read(&dev->live_dma_requests), READ_ONCE(dev->async_jobs),
+		READ_ONCE(dev->async_reserved_bytes));
 }
 /* Creates dev_attr_dma_stats: reading the file calls dma_stats_show(). */
 static DEVICE_ATTR_RO(dma_stats);
@@ -104,6 +106,7 @@ static int fpgagpu_open(struct inode *inode, struct file *file)
 		goto out_unlock;
 	}
 	ctx->dev = dev;
+	fpgagpu_dma_context_init(ctx);
 	init_waitqueue_head(&ctx->wait_q);
 
 	/*
@@ -137,6 +140,7 @@ static int fpgagpu_release(struct inode *inode, struct file *file)
 	struct fpgagpu_dev *dev = ctx->dev;
 
 	/* release runs on the final file reference, not every close of a dup() fd. */
+	fpgagpu_dma_context_close(ctx);
 	spin_lock(&dev->ctx_lock);
 	list_del(&ctx->list_node);
 	spin_unlock(&dev->ctx_lock);
@@ -230,18 +234,21 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = fpgagpu_dma_init(dev);
 	if (ret)
 		goto out_dma;
+	ret = fpgagpu_dma_queue_init(dev);
+	if (ret)
+		goto out_dma;
 
 	dev->ring = (struct fpgagpu_ring_buffer *)(dev->csr_base + FPGAGPU_RING_OFFSET);
 	if (ioread32(&dev->ring->reserved[0]) != QUEUE_SIZE) {
 		dev_err(&pdev->dev, "firmware ring capacity mismatch; reload matching firmware\n");
 		ret = -EPROTO;
-		goto out_dma;
+		goto out_queue;
 	}
 	head = ioread32(&dev->ring->head);
 	tail = ioread32(&dev->ring->tail);
 	if (head >= QUEUE_SIZE || tail >= QUEUE_SIZE || head != tail) {
 		ret = -EBUSY;
-		goto out_dma;
+		goto out_queue;
 	}
 	/* Firmware owns head; keep its indices. Bus mastering allows DMA to host RAM. */
 	pci_set_master(pdev);
@@ -282,6 +289,8 @@ out_irq:
 	free_irq(dev->irq, dev);
 out_master:
 	pci_clear_master(pdev);
+out_queue:
+	fpgagpu_dma_queue_shutdown(dev);
 out_dma:
 	pci_iounmap(pdev, dev->dma_base);
 out_csr:
@@ -307,6 +316,13 @@ static void fpgagpu_remove(struct pci_dev *pdev)
 	down_write(&dev->io_sem);
 	dev->disconnected = true;
 	wake_up_interruptible(&dev->wait_q);
+	/*
+	 * Workers need the read side to observe disconnected and release queued
+	 * resources. Never flush them while holding the write side they need.
+	 */
+	up_write(&dev->io_sem);
+	fpgagpu_dma_queue_shutdown(dev);
+	down_write(&dev->io_sem);
 	fpgagpu_irq_disable(dev);
 	/* Masking prevents new device events; synchronize_irq waits for running ISRs. */
 	synchronize_irq(dev->irq);

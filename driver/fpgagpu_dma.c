@@ -4,8 +4,9 @@
 #include <linux/vmalloc.h>
 
 /*
- * Synchronous ioctl: prepare private resources -> own the channel -> start ->
- * sleep for IRQ -> confirm stop -> release resources. There is no pending queue.
+ * Common execution: prepare private resources -> own the channel -> start ->
+ * sleep for IRQ -> confirm stop -> release resources. Async queues live in
+ * fpgagpu_dma_queue.c; this file owns hardware programming and retirement.
  * Lock nesting: io_sem (read) -> engine->lock -> engine->irq_lock.
  * The hard IRQ takes only irq_lock; it never waits for either sleeping lock.
  */
@@ -471,7 +472,7 @@ int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req
 	/*
 	 * Same engine serializes; independent engines may execute concurrently.
 	 * Preparation and cleanup stay outside this mutex: each request owns them.
-	 * Waiting callers sleep here; they are not placed on a driver request list.
+	 * Direct callers sleep here; queued jobs reach this point after dequeue.
 	 */
 	if (mutex_lock_interruptible(&engine->lock)) {
 		/* Restart is safe here because this request has not started hardware yet. */
