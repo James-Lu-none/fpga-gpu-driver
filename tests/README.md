@@ -14,12 +14,59 @@ checks, then runs the benchmark and unloads the module.
 - `test_dma_irq`: hardware IRQ completion, intentionally suppressed completion
   wakeups, timeout/signal recovery, shared-fd DMA and firmware events, and request
   release counters. Suppression tests notification loss, not a wedged DMA engine.
+- `test_dma_async`: batches, result IDs, per-context limits, synchronous/async
+  coexistence, WAIT timeout/signal retry, hardware timeout recovery and close.
 - `test_dma`: serial payload/range checks and multi-process DMA regressions.
 - `test_dma_concurrent`: standalone H2C/H2C, C2H/C2H and mixed-direction tests
   using independent processes, with payload and guard-byte verification.
 - `test_dma_unbind`: unbind with an open file, `ENODEV` after removal, rebind and
   successful DMA readback. Run after the other functional tests.
 - `test_opencl_*`: UMD/OpenCL workloads checked against expected results.
+
+## Async DMA interface
+
+The existing `DMA_TRANSFER` ioctl remains synchronous. `DMA_SUBMIT` prepares and
+pins a request in the submitting process, adds it to its channel's `pending_list`,
+and returns without waiting for DMA completion. Each channel has one work item
+that drains this list and calls the same IRQ/stop/drain core as synchronous DMA.
+
+```c
+struct fpgagpu_dma_submit submit = {
+    .transfer = { .direction = FPGAGPU_DMA_TO_DEVICE, .size = bytes,
+                  .ddr3_addr = address, .host_vaddr = (uintptr_t)buffer },
+    .request_id = 123,
+};
+/* Check ioctl return values in real callers. */
+ioctl(fd, FPGAGPU_IOC_DMA_SUBMIT, &submit);
+struct fpgagpu_dma_wait wait = { .request_id = 123, .timeout_ms = 30000 };
+ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &wait);
+/* Successful WAIT returns the transfer's 0/-errno in wait.status. */
+```
+
+- IDs are nonzero, caller-chosen and unique within one open file until reaped.
+  Different opens may use the same ID; dup/fork handles share one context.
+  The driver does not isolate VRAM address ownership between contexts.
+- Each context allows 16 accepted requests and 32 MiB of charged page spans;
+  the device allows 64 requests and 128 MiB. Admission is reserved before pinning.
+  A full budget returns `EAGAIN`; duplicate IDs return `EEXIST`.
+- Completed results keep their quota reservation until WAIT consumes them,
+  although DMA mappings and page pins are already released before completion.
+  This bounds unreaped metadata as well as queued resources.
+- `WAIT` timeout 0 checks once (`EAGAIN` if unfinished); 1..30000 ms sleeps.
+  A timeout or signal does not cancel or consume the request. Retry the same ID.
+  Copy-out failure preserves the result; concurrent reapers can see `EBUSY` or
+  `ENOENT`. Only one successful WAIT consumes a result.
+- Keep each submitted host buffer alive and untouched until successful WAIT.
+  H2C and C2H may run concurrently. Async jobs are FIFO within each channel;
+  synchronous callers may interleave through the shared engine mutex. There is
+  no automatic cross-channel dependency handling.
+- Final close cancels jobs still queued and waits for running work to retire.
+  Unbind stops admission, drains workers, then removes IRQ/BAR resources.
+  Accepted results remain reapable through an old fd after unbind; unfinished
+  queued work reports `-ENODEV`. Other old-fd device ioctls return `ENODEV`.
+- A transfer's hardware timeout starts when it runs, not when it enters the
+  queue. `WAIT` timeout is a separate caller deadline. Drain failure retains
+  unsafe-to-free mappings in quarantine and faults the physical channel.
 
 ## DMA benchmark
 
