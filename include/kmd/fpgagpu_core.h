@@ -99,6 +99,11 @@ extern int queue_mode;
  */
 struct fpgagpu_context {
     struct fpgagpu_dev *dev;
+    /* Async result ownership; device dma_queue_lock protects these fields. */
+    struct list_head dma_requests;
+    unsigned int dma_request_count;
+    u64 dma_reserved_bytes;
+    bool dma_closing;
     struct fpgagpu_ring_buffer *ring;
     wait_queue_head_t wait_q;
     int irq_fired;
@@ -131,7 +136,7 @@ struct fpgagpu_dma_request;
  * One object per physical channel, shared by all contexts.
  * lock: one caller owns the engine from programming through confirmed stop.
  * irq_lock: short sections sharing active/request status with the IRQ handler.
- * active is one running request, not a pending list; other callers wait on lock.
+ * active is the hardware request. pending_list holds prepared async jobs only.
  */
 struct fpgagpu_dma_engine {
     struct mutex lock;
@@ -139,6 +144,10 @@ struct fpgagpu_dma_engine {
     struct fpgagpu_dma_request *active;
     bool faulted;
     struct fpgagpu_dma_request *quarantined; /* retained if stop cannot be proven */
+    struct fpgagpu_dev *dev;
+    spinlock_t pending_lock;
+    struct list_head pending_list;
+    struct work_struct work;
     atomic64_t irqs;
     atomic64_t done;
     atomic64_t timeouts;
@@ -162,6 +171,11 @@ struct fpgagpu_dev {
     bool disconnected;
     struct fpgagpu_dma_engine dma[2]; /* H2C and C2H channel 0 */
     atomic64_t live_dma_requests;
+    /* Short metadata lock; never held across pinning, MMIO, waiting or usercopy. */
+    struct mutex dma_queue_lock;
+    struct workqueue_struct *dma_wq;
+    unsigned int async_jobs;
+    u64 async_reserved_bytes;
 
     struct list_head ctx_list; /* open sessions, not queued DMA requests */
     spinlock_t ctx_lock;
@@ -185,6 +199,12 @@ int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
                        struct fpgagpu_dma_request **result);
 int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req);
 void fpgagpu_dma_release(struct fpgagpu_dma_request *req);
+int fpgagpu_dma_queue_init(struct fpgagpu_dev *dev);
+void fpgagpu_dma_queue_shutdown(struct fpgagpu_dev *dev);
+void fpgagpu_dma_context_init(struct fpgagpu_context *ctx);
+void fpgagpu_dma_context_close(struct fpgagpu_context *ctx);
+int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg);
+int fpgagpu_dma_wait(struct fpgagpu_context *ctx, void __user *arg);
 int fpgagpu_dma_init(struct fpgagpu_dev *dev);
 void fpgagpu_dma_shutdown(struct fpgagpu_dev *dev);
 void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources);
