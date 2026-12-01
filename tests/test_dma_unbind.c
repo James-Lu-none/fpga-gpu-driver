@@ -29,6 +29,56 @@ static int binding(const char *operation)
 }
 static void restore(void) { if (unbound) (void)binding("bind"); }
 
+static int rebind_open(void)
+{
+    if (binding("bind")) return -1;
+    unbound = 0;
+    for (unsigned i = 0; i < 100; ++i) {
+        int fd = open(DEVICE, O_RDWR);
+        if (fd >= 0) return fd;
+        usleep(20000);
+    }
+    return -1;
+}
+
+struct wait_job { int fd, ret, status; };
+static void *wait_async(void *opaque)
+{
+    struct wait_job *job = opaque;
+    struct fpgagpu_dma_wait result = {.request_id = 4, .timeout_ms = 30000};
+    job->ret = ioctl(job->fd, FPGAGPU_IOC_DMA_WAIT, &result) < 0 ? -errno : 0;
+    job->status = result.status;
+    return NULL;
+}
+
+static int async_unbind(int fd, void *buffer)
+{
+    for (unsigned i = 1; i <= 4; ++i) {
+        struct fpgagpu_dma_submit input = {
+            .transfer = {.direction = 0, .size = BYTES,
+                         .ddr3_addr = 0x14000000ULL + (i - 1) * BYTES,
+                         .host_vaddr = (uintptr_t)buffer},
+            .request_id = i,
+        };
+        if (ioctl(fd, FPGAGPU_IOC_DMA_SUBMIT, &input) < 0) return -1;
+    }
+    struct wait_job job = {.fd = fd};
+    pthread_t waiter;
+    if (pthread_create(&waiter, NULL, wait_async, &job)) return -1;
+    usleep(1000);
+    int ret = binding("unbind");
+    if (!ret) unbound = 1;
+    pthread_join(waiter, NULL);
+    if (ret || job.ret || (job.status && job.status != -ENODEV)) return -1;
+    for (unsigned i = 1; i <= 3; ++i) {
+        struct fpgagpu_dma_wait result = {.request_id = i, .timeout_ms = 30000};
+        if (ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &result) < 0 ||
+            (result.status && result.status != -ENODEV)) return -1;
+    }
+    puts("PASS: unbind drains queued DMA and concurrent WAIT; old-fd results reapable");
+    return 0;
+}
+
 struct job { int fd, result; void *buffer; };
 static void *transfer(void *opaque)
 {
@@ -78,13 +128,7 @@ int main(void)
     }
     close(fd);
     fd = -1;
-    if (binding("bind")) goto out;
-    unbound = 0;
-    for (unsigned i = 0; i < 100; i++) {
-        fd = open(DEVICE, O_RDWR);
-        if (fd >= 0) break;
-        usleep(20000);
-    }
+    fd = rebind_open();
     if (fd < 0) { perror("open after rebind"); goto out; }
     if (ioctl(fd, FPGAGPU_IOC_GET_VERSION, version) < 0) goto out;
     struct fpgagpu_dma_param p = {
@@ -97,6 +141,18 @@ int main(void)
     if (ioctl(fd, FPGAGPU_IOC_DMA_TRANSFER, &p) < 0 ||
         memcmp(buffer, readback, BYTES)) goto out;
     puts("PASS: unbind with open fd, ENODEV, rebind and IRQ DMA readback");
+    if (async_unbind(fd, buffer)) goto out;
+    close(fd);
+    fd = rebind_open();
+    if (fd < 0) goto out;
+    p.direction = FPGAGPU_DMA_TO_DEVICE;
+    p.host_vaddr = (uintptr_t)buffer;
+    if (ioctl(fd, FPGAGPU_IOC_DMA_TRANSFER, &p) < 0) goto out;
+    p.direction = FPGAGPU_DMA_FROM_DEVICE;
+    p.host_vaddr = (uintptr_t)readback;
+    if (ioctl(fd, FPGAGPU_IOC_DMA_TRANSFER, &p) < 0 ||
+        memcmp(buffer, readback, BYTES)) goto out;
+    puts("PASS: rebind after async queue teardown supports DMA readback");
     failed = 0;
 out:
     if (fd >= 0) close(fd);
