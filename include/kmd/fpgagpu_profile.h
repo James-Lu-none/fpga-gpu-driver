@@ -13,13 +13,23 @@
 
 #define FPGAGPU_PROFILE_BUCKETS 65
 #define FPGAGPU_PROFILE_LOCKS 8
-#define FPGAGPU_PROFILE_METRICS 6
+#define FPGAGPU_PROFILE_METRICS 26
 #define FPGAGPU_PROFILE_PENDING 1024
 
 enum fpgagpu_profile_metric {
 	PROFILE_ENTER_WAIT = 0, /* add channel index: 0 H2C, 1 C2H */
 	PROFILE_IRQ_WAIT = 2,
 	PROFILE_QUEUE_WAIT = 4,
+	PROFILE_PREPARE = 6,
+	PROFILE_PIN = 8,
+	PROFILE_MAP = 10,
+	PROFILE_DESC = 12,
+	PROFILE_ENGINE_ACQUIRE = 14,
+	PROFILE_ENGINE_HOLD = 16,
+	PROFILE_START_IRQ = 18,
+	PROFILE_IRQ_RESUME = 20,
+	PROFILE_RETIRE = 22,
+	PROFILE_RELEASE = 24,
 };
 
 /* Requested/logical bytes, not allocator resident pages. Aliases are separate. */
@@ -72,6 +82,7 @@ int fpgagpu_profile_locks_start(struct fpgagpu_dev *dev);
 void fpgagpu_profile_locks_stop(struct fpgagpu_dev *dev);
 int fpgagpu_profile_features(struct fpgagpu_dev *dev, unsigned int features);
 int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start);
+ssize_t fpgagpu_stages_show(struct fpgagpu_dev *dev, char *buf);
 ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf);
 void fpgagpu_profile_pmon_start(void __iomem *base);
 void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,

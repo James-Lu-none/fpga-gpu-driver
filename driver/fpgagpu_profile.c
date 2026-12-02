@@ -205,7 +205,7 @@ ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf)
 			atomic64_read(&l->voluntary), atomic64_read(&l->involuntary),
 			atomic64_read(&l->failures));
 	}
-	for (i = 0; i < FPGAGPU_PROFILE_METRICS; ++i) {
+	for (i = 0; i < 6; ++i) {
 		struct fpgagpu_histogram *h = &p->metric[i];
 		n += sysfs_emit_at(buf, n, "metric=%s n=%lld ns=%lld max=%lld p50_hi=%llu p95_hi=%llu\n",
 			metrics[i], atomic64_read(&h->count), atomic64_read(&h->total_ns),
@@ -217,6 +217,27 @@ ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf)
 			i ? "c2h" : "h2c", atomic64_read(&p->cycles[i]),
 			atomic64_read(&p->data_beats[i]), atomic64_read(&p->transfers[i]),
 			atomic64_read(&p->invalid[i]));
+	up_read(&dev->io_sem);
+	return n;
+}
+
+/* A separate sysfs file keeps the bounded snapshot below PAGE_SIZE. */
+ssize_t fpgagpu_stages_show(struct fpgagpu_dev *dev, char *buf)
+{
+	static const char * const stages[] = {"prepare", "pin", "map", "descriptor",
+		"engine_acquire", "engine_hold", "start_irq", "irq_resume", "retire", "release"};
+	unsigned int i;
+	int n = 0;
+
+	down_read(&dev->io_sem);
+	for (i = 6; i < FPGAGPU_PROFILE_METRICS; ++i) {
+		struct fpgagpu_histogram *h = &dev->profile->metric[i];
+
+		n += sysfs_emit_at(buf, n, "metric=%s_%s n=%lld ns=%lld max=%lld p50_hi=%llu p95_hi=%llu\n",
+			stages[(i - 6) / 2], i % 2 ? "c2h" : "h2c", atomic64_read(&h->count),
+			atomic64_read(&h->total_ns), atomic64_read(&h->max_ns),
+			fpgagpu_histogram_percentile(h, 50), fpgagpu_histogram_percentile(h, 95));
+	}
 	up_read(&dev->io_sem);
 	return n;
 }

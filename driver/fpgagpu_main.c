@@ -103,12 +103,20 @@ static ssize_t dma_memory_show(struct device *device,
 }
 static DEVICE_ATTR_RO(dma_memory);
 
+static ssize_t dma_profile_stages_show(struct device *device,
+		struct device_attribute *attr, char *buf)
+{
+	return fpgagpu_stages_show(container_of(device, struct fpgagpu_dev, chardev), buf);
+}
+static DEVICE_ATTR_RO(dma_profile_stages);
+
 static struct attribute *fpgagpu_attrs[] = {
 	&dev_attr_dma_stats.attr,
 	&dev_attr_dma_profile.attr,
 	&dev_attr_dma_profile_control.attr,
 	&dev_attr_dma_profile_features.attr,
 	&dev_attr_dma_memory.attr,
+	&dev_attr_dma_profile_stages.attr,
 	NULL,
 };
 /* Builds fpgagpu_groups from fpgagpu_attrs for chardev.groups in probe. */
