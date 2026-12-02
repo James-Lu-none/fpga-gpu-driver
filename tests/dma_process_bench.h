@@ -18,6 +18,15 @@ struct process_result {
     int error;
 };
 
+struct process_state {
+    const struct process_options *options;
+    struct process_result result;
+    uint64_t operations, address;
+    int fd;
+    uint8_t *buffer, *scratch;
+    uint64_t *latency;
+};
+
 uint64_t process_now_ns(void);
 int process_io(int fd, void *buffer, size_t bytes, bool writing);
 unsigned process_direction(const struct process_options *options, uint64_t operation);
@@ -26,6 +35,7 @@ int process_submit(int fd, uint64_t id, unsigned direction, uint64_t address,
                    void *buffer, unsigned bytes);
 int process_reap(int fd, uint64_t id);
 int process_worker(const struct process_options *options, unsigned index, int socket);
+int process_run_loop(struct process_state *state);
 void process_output(const struct process_options *options, struct process_result *results,
                      uint64_t *latency);
 
