@@ -1,0 +1,32 @@
+#ifndef DMA_PROCESS_BENCH_H
+#define DMA_PROCESS_BENCH_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct process_options {
+    unsigned processes, bytes, depth, warmup, mode;
+    uint64_t total_bytes;
+    bool asynchronous, controlled;
+};
+
+struct process_result {
+    uint64_t start_ns, end_ns, completed, voluntary, involuntary;
+    uint64_t user_us, system_us, eagain, admission_ns;
+    unsigned slots, peak;
+    int error;
+};
+
+uint64_t process_now_ns(void);
+int process_io(int fd, void *buffer, size_t bytes, bool writing);
+unsigned process_direction(const struct process_options *options, uint64_t operation);
+int process_dma(int fd, unsigned direction, uint64_t address, void *buffer, unsigned bytes);
+int process_submit(int fd, uint64_t id, unsigned direction, uint64_t address,
+                   void *buffer, unsigned bytes);
+int process_reap(int fd, uint64_t id);
+int process_worker(const struct process_options *options, unsigned index, int socket);
+void process_output(const struct process_options *options, struct process_result *results,
+                     uint64_t *latency);
+
+#endif
