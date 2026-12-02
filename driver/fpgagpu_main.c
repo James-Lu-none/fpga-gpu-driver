@@ -1,4 +1,5 @@
 #include "../include/kmd/fpgagpu_core.h"
+#include "../include/kmd/fpgagpu_profile.h"
 #include <linux/idr.h>
 
 /*
@@ -44,8 +45,39 @@ static ssize_t dma_stats_show(struct device *device,
 }
 /* Creates dev_attr_dma_stats: reading the file calls dma_stats_show(). */
 static DEVICE_ATTR_RO(dma_stats);
+
+static ssize_t dma_profile_show(struct device *device,
+			       struct device_attribute *attr, char *buf)
+{
+	return fpgagpu_profile_show(container_of(device, struct fpgagpu_dev, chardev), buf);
+}
+static DEVICE_ATTR_RO(dma_profile);
+
+static ssize_t dma_profile_control_show(struct device *device,
+			struct device_attribute *attr, char *buf)
+{
+	struct fpgagpu_dev *dev = container_of(device, struct fpgagpu_dev, chardev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dev->profile_enabled));
+}
+
+static ssize_t dma_profile_control_store(struct device *device,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct fpgagpu_dev *dev = container_of(device, struct fpgagpu_dev, chardev);
+	bool start;
+	int ret = kstrtobool(buf, &start);
+
+	if (!ret)
+		ret = fpgagpu_profile_control(dev, start);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(dma_profile_control);
+
 static struct attribute *fpgagpu_attrs[] = {
 	&dev_attr_dma_stats.attr,
+	&dev_attr_dma_profile.attr,
+	&dev_attr_dma_profile_control.attr,
 	NULL,
 };
 /* Builds fpgagpu_groups from fpgagpu_attrs for chardev.groups in probe. */
@@ -61,6 +93,7 @@ static void fpgagpu_device_release(struct device *device)
 
 	if (dev->minor >= 0)
 		ida_free(&fpgagpu_minors, dev->minor);
+	fpgagpu_profile_free(dev);
 	kfree(dev);
 }
 
@@ -237,18 +270,21 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = fpgagpu_dma_queue_init(dev);
 	if (ret)
 		goto out_dma;
+	ret = fpgagpu_profile_init(dev);
+	if (ret)
+		goto out_queue;
 
 	dev->ring = (struct fpgagpu_ring_buffer *)(dev->csr_base + FPGAGPU_RING_OFFSET);
 	if (ioread32(&dev->ring->reserved[0]) != QUEUE_SIZE) {
 		dev_err(&pdev->dev, "firmware ring capacity mismatch; reload matching firmware\n");
 		ret = -EPROTO;
-		goto out_queue;
+		goto out_profile;
 	}
 	head = ioread32(&dev->ring->head);
 	tail = ioread32(&dev->ring->tail);
 	if (head >= QUEUE_SIZE || tail >= QUEUE_SIZE || head != tail) {
 		ret = -EBUSY;
-		goto out_queue;
+		goto out_profile;
 	}
 	/* Firmware owns head; keep its indices. Bus mastering allows DMA to host RAM. */
 	pci_set_master(pdev);
@@ -289,6 +325,8 @@ out_irq:
 	free_irq(dev->irq, dev);
 out_master:
 	pci_clear_master(pdev);
+out_profile:
+	fpgagpu_profile_shutdown(dev);
 out_queue:
 	fpgagpu_dma_queue_shutdown(dev);
 out_dma:
@@ -323,6 +361,7 @@ static void fpgagpu_remove(struct pci_dev *pdev)
 	up_write(&dev->io_sem);
 	fpgagpu_dma_queue_shutdown(dev);
 	down_write(&dev->io_sem);
+	fpgagpu_profile_shutdown(dev);
 	fpgagpu_irq_disable(dev);
 	/* Masking prevents new device events; synchronize_irq waits for running ISRs. */
 	synchronize_irq(dev->irq);

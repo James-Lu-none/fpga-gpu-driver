@@ -60,12 +60,20 @@ void fpgagpu_profile_free(struct fpgagpu_dev *dev)
 
 void fpgagpu_profile_shutdown(struct fpgagpu_dev *dev)
 {
+	unsigned int i;
+
 	if (!dev->profile)
 		return;
 	if (dev->profile_enabled)
 		dev->profile->end_ns = ktime_get_ns();
 	WRITE_ONCE(dev->profile_enabled, false);
 	fpgagpu_profile_locks_stop(dev);
+	for (i = 0; i < FPGAGPU_PROFILE_PENDING; ++i) {
+		if ((unsigned long)dev->profile->pending[i].task > 1) {
+			atomic64_inc(&dev->profile->lost);
+			dev->profile->pending[i].task = NULL;
+		}
+	}
 }
 
 int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start)
