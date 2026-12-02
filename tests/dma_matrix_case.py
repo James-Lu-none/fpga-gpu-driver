@@ -1,0 +1,159 @@
+"""One controlled native run: setup -> measured window -> validation."""
+import json
+import errno
+import math
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import time
+
+from dma_profile import SYSFS, cpu_delta, cpu_snapshot, parse_profile
+
+
+class NativeRun:
+    def __init__(self, command, directory):
+        self.error_file = (directory / 'stderr.log').open('wb')
+        self.output_file = (directory / 'stdout.jsonl').open('wb')
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=self.error_file, bufsize=0, start_new_session=True)
+        self.buffer = b''
+
+    def receive(self, stage, timeout):
+        deadline = time.monotonic() + timeout
+        while b'\n' not in self.buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+                raise TimeoutError(f'Native benchmark waiting for {stage}')
+            data = os.read(self.process.stdout.fileno(), 65536)
+            if not data:
+                raise RuntimeError(f'Native benchmark exited before {stage}; inspect stderr.log')
+            self.buffer += data
+        line, self.buffer = self.buffer.split(b'\n', 1)
+        self.output_file.write(line + b'\n')
+        self.output_file.flush()
+        result = json.loads(line)
+        if result.get('stage') != stage:
+            raise ValueError(f'Expected stage {stage}, got {result}')
+        return result
+
+    def send(self, command):
+        self.process.stdin.write(command.encode())
+        self.process.stdin.flush()
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait()
+            except ProcessLookupError:
+                self.process.wait()
+        self.process.stdin.close()
+        self.process.stdout.close()
+        self.error_file.close()
+        self.output_file.close()
+
+
+def dma_stats():
+    return {key: int(value) for key, value in
+            (field.split('=', 1) for field in (SYSFS / 'dma_stats').read_text().split())}
+
+
+def stop_when_idle(control):
+    deadline = time.monotonic() + 12
+    while True:
+        try:
+            control.write_text('0\n')
+            return
+        except OSError as error:
+            if error.errno != errno.EBUSY or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)  # Error cleanup waits for file-release DMA retirement.
+
+
+def check_stats(before, after, expected):
+    for name in ('live_requests', 'async_jobs', 'async_bytes'):
+        if before[name] or after[name]:
+            raise ValueError(f'DMA resources/reservations remain: {name}')
+    for channel, operations in zip(('h2c', 'c2h'), expected):
+        if after[f'{channel}_done'] - before[f'{channel}_done'] != operations:
+            raise ValueError(f'Wrong completed transfer count: {channel}')
+        if after[f'{channel}_irqs'] - before[f'{channel}_irqs'] < operations:
+            raise ValueError(f'Missing DMA interrupts: {channel}')
+        for field in ('timeouts', 'errors', 'drain_failures', 'faulted'):
+            if after[f'{channel}_{field}'] != before[f'{channel}_{field}']:
+                raise ValueError(f'DMA failure during cell: {channel}_{field}')
+        if after[f'{channel}_faulted']:
+            raise ValueError(f'Faulted DMA channel: {channel}')
+
+
+def run_cell(config, directory, executable, timeout=180):
+    directory.mkdir(parents=True)
+    command = [str(executable), '--controlled', '--processes', str(config['processes']),
+               '--bytes', str(config['bytes']), '--total-bytes', str(config['total_bytes']),
+               '--mode', config['mode'], '--depth', str(config['depth'])]
+    if config['interface'] == 'async':
+        command += ['--async']
+    (directory / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
+    native = NativeRun(command, directory)
+    control = SYSFS / 'dma_profile_control'
+    schedstats = Path('/proc/sys/kernel/sched_schedstats')
+    previous = schedstats.read_text().strip() if schedstats.exists() else None
+    profiling = False
+    try:
+        native.receive('ready', 90)
+        if config['profiled']:
+            if previous is not None:
+                schedstats.write_text('1\n')
+            control.write_text('1\n')
+            profiling = True
+        before_dma, before_cpu = dma_stats(), cpu_snapshot()
+        start = time.monotonic_ns()
+        native.send('G')
+        native.receive('done', timeout)
+        end = time.monotonic_ns()
+        after_cpu = cpu_snapshot()
+        if profiling:
+            control.write_text('0\n')
+            profiling = False
+        after_dma = dma_stats()
+        profile = None
+        if config['profiled']:
+            raw = (SYSFS / 'dma_profile').read_text()
+            (directory / 'kernel-profile.txt').write_text(raw)
+            profile = parse_profile(raw, previous is not None and schedstats.read_text().strip() == '1')
+        native.send('V')
+        result = native.receive('result', 90)
+        if native.process.wait(timeout=15) or result['completed_bytes'] != config['total_bytes']:
+            raise ValueError('Native benchmark/verification failed or fixed byte budget changed')
+        if (not math.isfinite(result['aggregate_mib_s']) or result['aggregate_mib_s'] <= 0 or
+                len(result['workers']) != config['processes'] or
+                len({worker['pid'] for worker in result['workers']}) != config['processes'] or
+                any(worker['error'] for worker in result['workers'])):
+            raise ValueError('Invalid throughput or independent-process results')
+        operations = config['total_bytes'] // config['bytes']
+        expected = (operations, 0) if config['mode'] == 'h2c' else (
+            (0, operations) if config['mode'] == 'c2h' else (operations // 2, operations // 2))
+        check_stats(before_dma, after_dma, expected)
+        if profile:
+            for name, count in zip(('h2c', 'c2h'), expected):
+                if profile['engines'][name]['n'] != count:
+                    raise ValueError(f'Measured hardware count differs: {name}')
+                queue_count = count if config['interface'] == 'async' else 0
+                if profile['metrics']['queue_' + name]['n'] != queue_count:
+                    raise ValueError(f'Wrong queue measurement count: {name}')
+        result.update(config=config, cpu=cpu_delta(before_cpu, after_cpu), kernel=profile,
+                      cpu_window_ns=end - start, stats_before=before_dma, stats_after=after_dma)
+        (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+        return result
+    finally:
+        try:
+            native.close()  # Terminate the group before waiting for outstanding file release.
+            stop_when_idle(control)
+        finally:
+            if previous is not None and config['profiled']:
+                schedstats.write_text(previous + '\n')
