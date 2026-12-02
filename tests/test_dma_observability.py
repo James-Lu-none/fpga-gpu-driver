@@ -1,0 +1,75 @@
+"""Validate feature isolation, retained resources and paired tradeoff reports."""
+import argparse
+import csv
+from pathlib import Path
+import tempfile
+import unittest
+
+from dma_profile import FEATURES, MEMORY, STAGES, parse_memory, parse_profile
+from dma_tradeoff_report import tradeoffs
+from run_dma_matrix import build_cells
+from test_dma_matrix import profile_text
+
+
+def memory_text():
+    lines = ['features=15 invalid=0 device_bytes=100 context_bytes=20 contexts=2 profiler_bytes=4096 page_size=4096']
+    peaks = {'request_bytes': 100, 'job_bytes': 50, 'kernel_accounted_bytes': 120,
+             'pinned_page_ref_bytes': 4096}
+    return '\n'.join(lines + [f'memory={key} current=0 peak={peaks.get(key, 0)}' for key in MEMORY])
+
+
+class ObservabilityTests(unittest.TestCase):
+    def test_memory_is_not_added_to_aliases_or_summed_peaks(self):
+        result = parse_memory(memory_text())
+        self.assertEqual(result['resources']['kernel_accounted_bytes']['peak'], 120)
+        self.assertEqual(result['resources']['pinned_page_ref_bytes']['peak'], 4096)
+        for text in (memory_text().replace('current=0 peak=100', 'current=1 peak=100'),
+                     memory_text().replace('invalid=0', 'invalid=1'),
+                     memory_text().replace('peak=100', 'peak=-1')):
+            with self.assertRaises(ValueError):
+                parse_memory(text)
+
+    def test_each_feature_is_independent(self):
+        for mode, features in FEATURES.items():
+            text = profile_text().replace('enabled=0', f'enabled=0 features={features}')
+            if not features & 1:
+                text = text.replace('n=2 ns=100 max=100 p50_hi=127 p95_hi=127',
+                                    'n=0 ns=0 max=0 p50_hi=0 p95_hi=0')
+            if not features & 4:
+                text = text.replace('cycles=12500000 beats=100 n=2', 'cycles=0 beats=0 n=0')
+            stages = '\n'.join(f'metric={stage}_{direction} n=0 ns=0 max=0 p50_hi=0 p95_hi=0'
+                               for stage in STAGES for direction in ('h2c', 'c2h'))
+            memory = memory_text().replace('features=15', f'features={features}')
+            result = parse_profile(text, True, stages, memory)
+            self.assertEqual('memory' in result, bool(features & 8))
+            self.assertEqual(result['engines']['h2c']['run_idle_ratio'] is None, not bool(features & 4))
+            if features & 8:
+                with self.assertRaises(ValueError):
+                    parse_profile(text, True, stages)
+
+    def test_grid_has_one_bare_reference_per_workload(self):
+        args = argparse.Namespace(processes=[1, 4], extra_processes=[], extra_max_bytes=4096,
+            sizes=[4096], depths=[64], modes=['h2c'], repeats=1,
+            total_bytes=1048576, seed=0, profile_modes=list(FEATURES))
+        cells = build_cells(args)
+        self.assertEqual(len(cells), 24)
+        self.assertEqual(sum(not c['profiled'] for c in cells), 4)
+
+    def test_tradeoffs_use_matched_bare_and_optional_memory(self):
+        config = dict(processes=1, bytes=4096, mode='h2c', interface='async', depth=64, repeat=0)
+        bare = dict(config=dict(config, profiled=False), kernel=None, workers=[],
+                    aggregate_mib_s=100, latency_p95_ns=1000, wall_ns=100)
+        sample = dict(config=dict(config, profiled=True, profile_mode='memory'),
+                      kernel={'memory': parse_memory(memory_text())},
+                      aggregate_mib_s=80, latency_p95_ns=1500, wall_ns=125)
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            tradeoffs(directory, [bare, sample])
+            row = next(csv.DictReader((directory / 'tradeoffs.csv').read_text().splitlines()))
+            self.assertEqual(float(row['elapsed_change_pct']), 25)
+            self.assertEqual(row['diagnostic_peak_kernel_accounted_bytes'], '120')
+            self.assertEqual(row['diagnostic_peak_pinned_page_ref_bytes'], '4096')
+
+
+if __name__ == '__main__':
+    unittest.main()

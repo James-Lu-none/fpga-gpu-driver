@@ -3,6 +3,7 @@ import csv
 import json
 import statistics
 from dma_submission_report import submission_summary
+from dma_tradeoff_report import tradeoffs
 
 
 def write_csv(path, rows):
@@ -23,6 +24,7 @@ def report(directory, records):
     for result in records:
         c = result['config']
         identity = {key: c[key] for key in ('processes', 'bytes', 'mode', 'interface', 'depth', 'repeat', 'profiled')}
+        identity['profile_mode'] = c.get('profile_mode', 'all' if c['profiled'] else 'bare')
         row = dict(identity, total_bytes=c['total_bytes'], mib_s=result['aggregate_mib_s'],
                    operations_per_process=c['total_bytes'] // c['processes'] // c['bytes'],
                    submission_ns=result['submission_ns'],
@@ -40,7 +42,7 @@ def report(directory, records):
             row['system_' + name + '_pct'] = result['cpu']['cpus']['cpu']['percent'][name]
         kernel = result['kernel']
         for name in ('h2c', 'c2h'):
-            row[name + '_idle_profiled_pct'] = kernel['engines'][name]['run_idle_ratio'] * 100 if kernel else None
+            row[name + '_idle_profiled_pct'] = kernel['engines'][name]['run_idle_ratio'] * 100 if kernel and kernel['engines'][name]['run_idle_ratio'] is not None else None
         cells.append(row)
         workers.extend(dict(identity, **worker) for worker in result['workers'])
         for name, cpu in result['cpu']['cpus'].items():
@@ -58,6 +60,7 @@ def report(directory, records):
                        ('locks', locks), ('kernel-stages', stages), ('hardware', hardware)]:
         write_csv(directory / f'{name}.csv', rows)
 
+    tradeoffs(directory, records)
     if not any(c['profiled'] for c in cells):
         (directory / 'summary.md').write_text(submission_summary(cells, metadata))
         return
@@ -73,8 +76,10 @@ def report(directory, records):
         lines += ['DUT CONFIG_IRQ_TIME_ACCOUNTING=n: Hardirq/Softirq percentages use coarse tick sampling; zero is not proof of zero IRQ execution time.', '']
     elif irq_accounting is None:
         lines += ['Kernel IRQ time-accounting configuration is unavailable; interpret IRQ CPU percentages as tick-based observations.', '']
+    overview_mode = 'all' if any(c['profile_mode'] == 'all' for c in cells) else next(c['profile_mode'] for c in cells if c['profiled'])
+    cells = [c for c in cells if not c['profiled'] or c['profile_mode'] == overview_mode]
     variants = {(c['interface'], c['depth']) for c in cells}
-    maximum = max(depth for interface, depth in variants if interface == 'async')
+    maximum = max((depth for interface, depth in variants if interface == 'async'), default=1)
     selected = [c for c in cells if c['interface'] == 'sync' or c['depth'] == maximum]
     for mode in sorted({c['mode'] for c in selected}):
         lines += [f'### {mode}', '',
@@ -94,12 +99,14 @@ def report(directory, records):
             speed = statistics.median(c['mib_s'] for c in bare)
             prof_speed = statistics.median(c['mib_s'] for c in observed)
             latency = statistics.median(c['p95_ns'] for c in bare) / 1000
-            idle = [statistics.median(c[name + '_idle_profiled_pct'] for c in observed) for name in ('h2c', 'c2h')]
+            idle = [statistics.median(c[name + '_idle_profiled_pct'] for c in observed) if all(c[name + '_idle_profiled_pct'] is not None for c in observed) else None for name in ('h2c', 'c2h')]
+            idle_text = ['N/A' if value is None else f'{value:.1f}%' for value in idle]
             lines.append(f'| {processes} | {size} | {interface}/{depth} | {speed:.2f} | {latency:.2f} | '
-                         f'{(speed / prof_speed - 1) * 100:+.1f}% | {idle[0]:.1f}% | {idle[1]:.1f}% |')
+                         f'{(speed / prof_speed - 1) * 100:+.1f}% | {idle_text[0]} | {idle_text[1]} |')
         lines.append('')
-    lines += ['Profiling changes timing; reported hardware idle is PMON RUN duty over the profiled window, using the configured AXI clock.',
-              'Mutex/rwsem timings use native events. DMA spinlocks time failed trylock through acquisition, including the short qspinlock pending path. Hold time is excluded.',
+    lines += ['Detailed per-feature overhead and memory peaks: see tradeoffs.md, tradeoffs.csv and memory.csv.',
+              'Profiling changes timing; reported hardware idle is PMON RUN duty over the profiled window, using the configured AXI clock.',
+              'Mutex/rwsem timings use native events. DMA spinlocks time failed trylock through acquisition, including the short qspinlock pending path. Contention events exclude hold time; engine_acquire/engine_hold stage metrics include successful fast-path acquisitions and hold intervals.',
               'Mutex sleep/runqueue fields require enabled scheduler statistics; unavailable fields are blank, not zero.',
               'Caller CPU excludes async kernel workers; whole-system/per-CPU /proc/stat includes them and background activity.',
               'CPU percentages are tick-quantized; zero-tick windows are unavailable. Results are observational; no speed threshold.']
