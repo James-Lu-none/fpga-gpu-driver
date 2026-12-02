@@ -2,6 +2,10 @@
 #include <linux/log2.h>
 #include <linux/vmalloc.h>
 
+static unsigned long profile_clock_hz = 125000000;
+module_param(profile_clock_hz, ulong, 0444);
+MODULE_PARM_DESC(profile_clock_hz, "XDMA AXI clock Hz; AX7A200B XCI axisten_freq=125 MHz");
+
 /* Log2 histograms bound memory; exported percentiles are upper bounds, not exact. */
 void fpgagpu_histogram_add(struct fpgagpu_histogram *hist, u64 ns)
 {
@@ -52,4 +56,98 @@ int fpgagpu_profile_init(struct fpgagpu_dev *dev)
 void fpgagpu_profile_free(struct fpgagpu_dev *dev)
 {
 	kvfree(dev->profile);
+}
+
+void fpgagpu_profile_shutdown(struct fpgagpu_dev *dev)
+{
+	if (!dev->profile)
+		return;
+	if (dev->profile_enabled)
+		dev->profile->end_ns = ktime_get_ns();
+	WRITE_ONCE(dev->profile_enabled, false);
+	fpgagpu_profile_locks_stop(dev);
+}
+
+int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start)
+{
+	struct fpgagpu_profile *p = dev->profile;
+	unsigned int i;
+	int ret = 0;
+
+	down_write(&dev->io_sem);
+	if (dev->disconnected) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (atomic64_read(&dev->live_dma_requests) || dev->async_jobs) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!start) {
+		fpgagpu_profile_shutdown(dev);
+		goto out;
+	}
+	if (dev->profile_enabled || !profile_clock_hz) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* No requests/probes are active; reset counters but retain lock addresses. */
+	memset(p, 0, offsetof(struct fpgagpu_profile, addresses));
+	for (i = 0; i < 2; ++i) {
+		atomic64_set(&p->cycles[i], 0);
+		atomic64_set(&p->data_beats[i], 0);
+		atomic64_set(&p->transfers[i], 0);
+		atomic64_set(&p->invalid[i], 0);
+	}
+	atomic64_set(&p->lost, 0);
+	ret = fpgagpu_profile_locks_start(dev);
+	if (!ret) {
+		p->start_ns = ktime_get_ns();
+		p->end_ns = 0;
+		WRITE_ONCE(dev->profile_enabled, true);
+	}
+out:
+	up_write(&dev->io_sem);
+	return ret;
+}
+
+ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf)
+{
+	static const char * const locks[] = {"metadata", "io_sem", "engine_h2c",
+		"engine_c2h", "irq_h2c", "irq_c2h", "pending_h2c", "pending_c2h"};
+	static const char * const metrics[] = {"ioctl_wait_h2c", "ioctl_wait_c2h",
+		"completion_wait_h2c", "completion_wait_c2h", "queue_h2c", "queue_c2h"};
+	struct fpgagpu_profile *p = dev->profile;
+	unsigned int i;
+	u64 window;
+	int n;
+
+	down_read(&dev->io_sem);
+	window = p->start_ns ? (p->end_ns ?: ktime_get_ns()) - p->start_ns : 0;
+	n = sysfs_emit(buf, "enabled=%u clock_hz=%lu window_ns=%llu lost=%lld schedstats_config=%u\n",
+		dev->profile_enabled, profile_clock_hz, window,
+		atomic64_read(&p->lost), IS_ENABLED(CONFIG_SCHEDSTATS));
+	for (i = 0; i < FPGAGPU_PROFILE_LOCKS; ++i) {
+		struct fpgagpu_lock_profile *l = &p->locks[i];
+		n += sysfs_emit_at(buf, n, "lock=%s n=%lld ns=%lld max=%lld spin=%lld sleep=%lld rq=%lld vcsw=%lld ivcsw=%lld fail=%lld\n",
+			locks[i], atomic64_read(&l->wait.count), atomic64_read(&l->wait.total_ns),
+			atomic64_read(&l->wait.max_ns), atomic64_read(&l->spin_ns),
+			atomic64_read(&l->sleep_ns), atomic64_read(&l->runqueue_ns),
+			atomic64_read(&l->voluntary), atomic64_read(&l->involuntary),
+			atomic64_read(&l->failures));
+	}
+	for (i = 0; i < FPGAGPU_PROFILE_METRICS; ++i) {
+		struct fpgagpu_histogram *h = &p->metric[i];
+		n += sysfs_emit_at(buf, n, "metric=%s n=%lld ns=%lld max=%lld p50_hi=%llu p95_hi=%llu\n",
+			metrics[i], atomic64_read(&h->count), atomic64_read(&h->total_ns),
+			atomic64_read(&h->max_ns), fpgagpu_histogram_percentile(h, 50),
+			fpgagpu_histogram_percentile(h, 95));
+	}
+	for (i = 0; i < 2; ++i)
+		n += sysfs_emit_at(buf, n, "engine=%s cycles=%lld beats=%lld n=%lld invalid=%lld\n",
+			i ? "c2h" : "h2c", atomic64_read(&p->cycles[i]),
+			atomic64_read(&p->data_beats[i]), atomic64_read(&p->transfers[i]),
+			atomic64_read(&p->invalid[i]));
+	up_read(&dev->io_sem);
+	return n;
 }

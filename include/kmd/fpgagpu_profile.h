@@ -47,6 +47,7 @@ void fpgagpu_histogram_add(struct fpgagpu_histogram *hist, u64 ns);
 u64 fpgagpu_histogram_percentile(struct fpgagpu_histogram *hist, unsigned int pct);
 int fpgagpu_profile_init(struct fpgagpu_dev *dev);
 void fpgagpu_profile_free(struct fpgagpu_dev *dev);
+void fpgagpu_profile_shutdown(struct fpgagpu_dev *dev);
 int fpgagpu_profile_locks_start(struct fpgagpu_dev *dev);
 void fpgagpu_profile_locks_stop(struct fpgagpu_dev *dev);
 int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start);
