@@ -552,7 +552,7 @@ int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req
 	const struct fpgagpu_dma_config *cfg =
 		&dma_configs[req->direction == DMA_FROM_DEVICE];
 	struct fpgagpu_dma_engine *engine = &dev->dma[cfg->index];
-	u64 lock_start = req->entered_ns ? ktime_get_ns() : 0, acquired = 0;
+	u64 lock_start = req->entered_ns ? ktime_get_ns() : 0, acquired = 0, hold_end;
 	int ret;
 
 	/*
@@ -571,9 +571,11 @@ int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req
 	ret = request_run(dev, cfg, req);
 	if (req->wait_end_ns)
 		fpgagpu_profile_record(dev, PROFILE_RETIRE + cfg->index, ktime_get_ns() - req->wait_end_ns);
+	/* Timestamp before unlock: a newly runnable owner may preempt us there. */
+	hold_end = acquired ? ktime_get_ns() : 0;
 	mutex_unlock(&engine->lock);
 	if (acquired)
-		fpgagpu_profile_record(dev, PROFILE_ENGINE_HOLD + cfg->index, ktime_get_ns() - acquired);
+		fpgagpu_profile_record(dev, PROFILE_ENGINE_HOLD + cfg->index, hold_end - acquired);
 	return ret;
 }
 
