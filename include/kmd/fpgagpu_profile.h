@@ -7,7 +7,7 @@
 #define FPGAGPU_PROFILE_BUCKETS 65
 #define FPGAGPU_PROFILE_LOCKS 8
 #define FPGAGPU_PROFILE_METRICS 6
-#define FPGAGPU_PROFILE_PENDING 256
+#define FPGAGPU_PROFILE_PENDING 1024
 
 enum fpgagpu_profile_metric {
 	PROFILE_ENTER_WAIT = 0, /* add channel index: 0 H2C, 1 C2H */
