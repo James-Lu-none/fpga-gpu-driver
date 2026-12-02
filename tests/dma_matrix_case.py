@@ -75,8 +75,10 @@ def stop_when_idle(control):
             time.sleep(0.05)  # Error cleanup waits for file-release DMA retirement.
 
 
-def check_stats(before, after, expected):
-    for name in ('live_requests', 'async_jobs', 'async_bytes'):
+def check_stats(before, after, expected, legacy=False):
+    if legacy and 'async_jobs' in before:
+        raise ValueError('Historical sync-only KMD expected, found async accounting')
+    for name in (('live_requests',) if legacy else ('live_requests', 'async_jobs', 'async_bytes')):
         if before[name] or after[name]:
             raise ValueError(f'DMA resources/reservations remain: {name}')
     for channel, operations in zip(('h2c', 'c2h'), expected):
@@ -100,7 +102,10 @@ def run_cell(config, directory, executable, timeout=180):
         command += ['--async']
     (directory / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
     native = NativeRun(command, directory)
-    control = SYSFS / 'dma_profile_control'
+    legacy = config.get('legacy_sync', False)
+    if legacy and (config['interface'] != 'sync' or config['profiled']):
+        raise ValueError('Historical KMD allows bare synchronous workloads only')
+    control = None if legacy else SYSFS / 'dma_profile_control'
     schedstats = Path('/proc/sys/kernel/sched_schedstats')
     previous = schedstats.read_text().strip() if schedstats.exists() else None
     profiling = False
@@ -135,10 +140,13 @@ def run_cell(config, directory, executable, timeout=180):
                 len({worker['pid'] for worker in result['workers']}) != config['processes'] or
                 any(worker['error'] for worker in result['workers'])):
             raise ValueError('Invalid throughput or independent-process results')
+        if (not 0 < result['submission_ns'] <= result['wall_ns'] or
+                result['submission_ns'] + result['drain_after_submit_ns'] != result['wall_ns']):
+            raise ValueError('Invalid batch submission/completion timeline')
         operations = config['total_bytes'] // config['bytes']
         expected = (operations, 0) if config['mode'] == 'h2c' else (
             (0, operations) if config['mode'] == 'c2h' else (operations // 2, operations // 2))
-        check_stats(before_dma, after_dma, expected)
+        check_stats(before_dma, after_dma, expected, legacy)
         if profile:
             for name, count in zip(('h2c', 'c2h'), expected):
                 if profile['engines'][name]['n'] != count:
@@ -153,7 +161,8 @@ def run_cell(config, directory, executable, timeout=180):
     finally:
         try:
             native.close()  # Terminate the group before waiting for outstanding file release.
-            stop_when_idle(control)
+            if control is not None:
+                stop_when_idle(control)
         finally:
             if previous is not None and config['profiled']:
                 schedstats.write_text(previous + '\n')

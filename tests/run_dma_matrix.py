@@ -26,20 +26,27 @@ def integers(text):
 
 def build_cells(args):
     cells = []
-    variants = [('sync', 1)] + [('async', depth) for depth in args.depths]
+    legacy = getattr(args, 'legacy_sync', False)
+    variants = [('sync', 1)] + ([] if legacy else [('async', depth) for depth in args.depths])
     for size in args.sizes:
         processes = args.processes + (args.extra_processes if size <= args.extra_max_bytes else [])
         for count, mode, (interface, depth), repeat in itertools.product(
                 processes, args.modes, variants, range(args.repeats)):
             unit = count * size
-            if args.total_bytes % unit or args.total_bytes < unit or (
-                    mode == 'duplex' and (args.total_bytes // unit) % 2):
+            operations = getattr(args, 'operations_per_process', None)
+            total = unit * operations if operations is not None else args.total_bytes
+            if total % unit or total < unit or (mode == 'duplex' and (total // unit) % 2):
                 raise ValueError(f'Fixed byte budget cannot give equal work: P={count}, bytes={size}, mode={mode}')
-            for profiled in (False, True):
+            if total > 16 * 1024 ** 3 or total // size > 16 * 1024 ** 2:
+                raise ValueError('Matrix cell exceeds native byte/sample bounds')
+            for profiled in ([False] if legacy or getattr(args, 'bare_only', False) else [False, True]):
                 cells.append(dict(processes=count, bytes=size, mode=mode, interface=interface,
-                                  depth=depth, repeat=repeat, profiled=profiled, total_bytes=args.total_bytes))
+                                  depth=depth, repeat=repeat, profiled=profiled, total_bytes=total,
+                                  operations_per_process=total // unit, legacy_sync=legacy))
     # Randomize matched pairs while keeping both passes of a workload together.
-    pairs = [cells[i:i + 2] for i in range(0, len(cells), 2)]
+    paired = not (legacy or getattr(args, 'bare_only', False))
+    stride = 2 if paired else 1
+    pairs = [cells[i:i + stride] for i in range(0, len(cells), stride)]
     rng = random.Random(args.seed)
     rng.shuffle(pairs)
     for pair in pairs:
@@ -55,7 +62,11 @@ def main():
     parser.add_argument('--sizes', type=integers, default=integers('256,4096,1048576'))
     parser.add_argument('--depths', type=integers, default=integers('1,8,64'))
     parser.add_argument('--modes', nargs='+', choices=['h2c', 'c2h', 'duplex'], default=['h2c', 'c2h', 'duplex'])
-    parser.add_argument('--total-bytes', type=int, default=32 * 1024 * 1024)
+    work = parser.add_mutually_exclusive_group()
+    work.add_argument('--total-bytes', type=int, default=32 * 1024 * 1024)
+    work.add_argument('--operations-per-process', type=int)
+    parser.add_argument('--bare-only', action='store_true')
+    parser.add_argument('--legacy-sync', action='store_true', help='Historical sync-only KMD without profiling/async stats')
     parser.add_argument('--repeats', type=int, default=1)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--case-timeout', type=float, default=180)
@@ -66,14 +77,17 @@ def main():
             set(args.processes) & set(args.extra_processes) or args.repeats < 1 or
             args.repeats > 10 or args.case_timeout <= 0 or args.total_bytes < 1 or
             args.total_bytes > 16 * 1024 * 1024 * 1024 or len(args.modes) != len(set(args.modes)) or
+            args.operations_per_process is not None and args.operations_per_process < 1 or
             any(size < 64 or size % 64 or size > 8 * 1024 * 1024 for size in args.sizes) or
             any(args.total_bytes // size > 16 * 1024 * 1024 for size in args.sizes)):
         parser.error('Invalid process/depth/size/repetition/sample bounds')
     cells = build_cells(args)
+    if args.operations_per_process is not None:
+        args.total_bytes = None  # Per-cell bytes vary with N, M and request size.
     if args.dry_run:
         print(json.dumps({'planned_cells': len(cells), 'cells': cells}, indent=2))
         return
-    if not (SYSFS / 'dma_profile_control').exists():
+    if not args.legacy_sync and not (SYSFS / 'dma_profile_control').exists():
         parser.error('Load the profiling-capable KMD before running the matrix')
     if args.output.exists() and any(args.output.iterdir()):
         parser.error('Output directory must be empty; preserve earlier measurements')
