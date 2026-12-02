@@ -23,6 +23,7 @@ struct process_state {
     struct process_result result;
     uint64_t operations, address;
     int fd;
+    size_t stride;
     uint8_t *buffer, *scratch;
     uint64_t *latency;
 };

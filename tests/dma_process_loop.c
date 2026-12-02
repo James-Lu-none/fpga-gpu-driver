@@ -28,7 +28,7 @@ int process_run_loop(struct process_state *state)
             if (!candidate) candidate = attempt;
             int ret = process_submit(state->fd, next + 1, direction,
                                      state->address + direction * o->bytes,
-                                     state->buffer + (size_t)slot * o->bytes, o->bytes);
+                                     state->buffer + (size_t)slot * state->stride, o->bytes);
             if (ret == -EAGAIN) {
                 ++r->eagain;
                 if (next > r->completed) break; /* Reap existing work to release quota. */
