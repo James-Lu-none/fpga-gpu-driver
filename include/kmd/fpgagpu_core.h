@@ -177,6 +177,7 @@ struct fpgagpu_dev {
     struct workqueue_struct *dma_wq;
     unsigned int async_jobs;
     u64 async_reserved_bytes;
+    unsigned int profile_features; /* selectable while profiling is stopped */
     bool profile_enabled; /* opt-in; no timestamps or PMON reads when disabled */
     struct fpgagpu_profile *profile;
 

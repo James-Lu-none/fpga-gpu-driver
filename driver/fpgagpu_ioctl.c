@@ -208,7 +208,7 @@ long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     if (down_read_interruptible(&dev->io_sem))
         return -ERESTARTSYS;
     /* An ioctl crossing an epoch boundary is excluded rather than mis-timed. */
-    if (!READ_ONCE(dev->profile_enabled))
+    if (!fpgagpu_profile_has(dev, FPGAGPU_PROFILE_STAGES))
         entered_ns = 0;
     else if (!entered_ns || entered_ns < dev->profile->start_ns) {
         if (cmd == FPGAGPU_IOC_DMA_TRANSFER || cmd == FPGAGPU_IOC_DMA_SUBMIT)

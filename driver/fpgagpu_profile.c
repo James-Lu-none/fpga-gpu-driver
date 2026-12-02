@@ -50,6 +50,7 @@ int fpgagpu_profile_init(struct fpgagpu_dev *dev)
 		p->addresses[6 + i] = &dev->dma[i].pending_lock;
 	}
 	dev->profile = p;
+	dev->profile_features = FPGAGPU_PROFILE_ALL;
 	return 0;
 }
 
@@ -106,6 +107,23 @@ void fpgagpu_profile_shutdown(struct fpgagpu_dev *dev)
 	}
 }
 
+int fpgagpu_profile_features(struct fpgagpu_dev *dev, unsigned int features)
+{
+	int ret = 0;
+
+	if (!features || (features & ~FPGAGPU_PROFILE_ALL))
+		return -EINVAL;
+	down_write(&dev->io_sem);
+	if (dev->disconnected)
+		ret = -ENODEV;
+	else if (dev->profile_enabled || atomic64_read(&dev->live_dma_requests) || dev->async_jobs)
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(dev->profile_features, features);
+	up_write(&dev->io_sem);
+	return ret;
+}
+
 int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start)
 {
 	struct fpgagpu_profile *p = dev->profile;
@@ -123,7 +141,8 @@ int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start)
 	}
 	/* With no jobs left, only the workers' final empty-list check can remain. */
 	flush_workqueue(dev->dma_wq);
-	if (start && IS_ENABLED(CONFIG_PREEMPT_RT)) {
+	if (start && (dev->profile_features & FPGAGPU_PROFILE_LOCKS_ON) &&
+	    IS_ENABLED(CONFIG_PREEMPT_RT)) {
 		ret = -EOPNOTSUPP; /* spinlock_t is sleepable on RT kernels. */
 		goto out;
 	}
@@ -144,7 +163,8 @@ int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start)
 		atomic64_set(&p->invalid[i], 0);
 	}
 	atomic64_set(&p->lost, 0);
-	ret = fpgagpu_profile_locks_start(dev);
+	if (dev->profile_features & FPGAGPU_PROFILE_LOCKS_ON)
+		ret = fpgagpu_profile_locks_start(dev);
 	if (!ret) {
 		p->start_ns = ktime_get_ns();
 		p->end_ns = 0;
@@ -168,8 +188,8 @@ ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf)
 
 	down_read(&dev->io_sem);
 	window = p->start_ns ? (p->end_ns ?: ktime_get_ns()) - p->start_ns : 0;
-	n = sysfs_emit(buf, "enabled=%u clock_hz=%lu window_ns=%llu lost=%lld schedstats_config=%u spin_all_slowpaths=1\n",
-		dev->profile_enabled, profile_clock_hz, window,
+	n = sysfs_emit(buf, "enabled=%u features=%u clock_hz=%lu window_ns=%llu lost=%lld schedstats_config=%u spin_all_slowpaths=1\n",
+		dev->profile_enabled, dev->profile_features, profile_clock_hz, window,
 		atomic64_read(&p->lost), IS_ENABLED(CONFIG_SCHEDSTATS));
 	for (i = 0; i < FPGAGPU_PROFILE_LOCKS; ++i) {
 		struct fpgagpu_lock_profile *l = &p->locks[i];

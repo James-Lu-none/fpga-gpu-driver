@@ -4,6 +4,13 @@
 #include "fpgagpu_core.h"
 #include <linux/ktime.h>
 
+/* Features are independent; the legacy control=1 enables the configured mask. */
+#define FPGAGPU_PROFILE_STAGES BIT(0)
+#define FPGAGPU_PROFILE_LOCKS_ON BIT(1)
+#define FPGAGPU_PROFILE_PMON BIT(2)
+#define FPGAGPU_PROFILE_MEMORY BIT(3)
+#define FPGAGPU_PROFILE_ALL GENMASK(3, 0)
+
 #define FPGAGPU_PROFILE_BUCKETS 65
 #define FPGAGPU_PROFILE_LOCKS 8
 #define FPGAGPU_PROFILE_METRICS 6
@@ -50,6 +57,7 @@ void fpgagpu_profile_free(struct fpgagpu_dev *dev);
 void fpgagpu_profile_shutdown(struct fpgagpu_dev *dev);
 int fpgagpu_profile_locks_start(struct fpgagpu_dev *dev);
 void fpgagpu_profile_locks_stop(struct fpgagpu_dev *dev);
+int fpgagpu_profile_features(struct fpgagpu_dev *dev, unsigned int features);
 int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start);
 ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf);
 void fpgagpu_profile_pmon_start(void __iomem *base);
@@ -58,10 +66,15 @@ void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
 void fpgagpu_profile_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
 			       unsigned int index);
 
+static inline bool fpgagpu_profile_has(struct fpgagpu_dev *dev, unsigned int feature)
+{
+	return READ_ONCE(dev->profile_enabled) && (READ_ONCE(dev->profile_features) & feature);
+}
+
 static inline void fpgagpu_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
 				     unsigned int index)
 {
-	if (unlikely(READ_ONCE(dev->profile_enabled)))
+	if (unlikely(fpgagpu_profile_has(dev, FPGAGPU_PROFILE_LOCKS_ON)))
 		fpgagpu_profile_spin_lock(dev, lock, index);
 	else
 		spin_lock(lock);
@@ -69,7 +82,7 @@ static inline void fpgagpu_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
 
 /* Preserve the caller's IRQ state exactly like spin_lock_irqsave(). */
 #define fpgagpu_spin_lock_irqsave(dev, lock, flags, index) do { \
-	if (unlikely(READ_ONCE((dev)->profile_enabled))) { \
+	if (unlikely(fpgagpu_profile_has(dev, FPGAGPU_PROFILE_LOCKS_ON))) { \
 		local_irq_save(flags); \
 		fpgagpu_profile_spin_lock(dev, lock, index); \
 	} else { \
@@ -79,13 +92,13 @@ static inline void fpgagpu_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
 
 static inline u64 fpgagpu_profile_now(struct fpgagpu_dev *dev)
 {
-	return READ_ONCE(dev->profile_enabled) ? ktime_get_ns() : 0;
+	return fpgagpu_profile_has(dev, FPGAGPU_PROFILE_STAGES) ? ktime_get_ns() : 0;
 }
 
 static inline void fpgagpu_profile_record(struct fpgagpu_dev *dev,
 					 unsigned int metric, u64 ns)
 {
-	if (READ_ONCE(dev->profile_enabled))
+	if (fpgagpu_profile_has(dev, FPGAGPU_PROFILE_STAGES))
 		fpgagpu_histogram_add(&dev->profile->metric[metric], ns);
 }
 

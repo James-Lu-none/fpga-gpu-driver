@@ -381,7 +381,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	dma_wmb();
 	req->active = true;
 	req->started = true;
-	if (req->entered_ns)
+	if (fpgagpu_profile_has(dev, FPGAGPU_PROFILE_PMON))
 		fpgagpu_profile_pmon_start(base);
 	iowrite32(CH_BUSY | CH_EVENTS, base + CH_CTRL);
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
@@ -423,7 +423,7 @@ static int request_run(struct fpgagpu_dev *dev,
 
 	/* Only this bounded stop/drain check polls; normal completion is IRQ-only. */
 	stop_ret = stop_channel(dev, cfg);
-	if (req->entered_ns)
+	if (fpgagpu_profile_has(dev, FPGAGPU_PROFILE_PMON))
 		fpgagpu_profile_pmon_end(dev, cfg->index, base, !ret && !stop_ret);
 	/* An IRQ may still hold req even after masking: wait before detaching/freeing it. */
 	synchronize_irq(dev->irq);
