@@ -1,36 +1,63 @@
 #!/usr/bin/env python3
-"""Hardware smoke check for native contention probes and XDMA AUTO counters."""
+"""Hardware smoke check for isolated feature modes and error-path memory cleanup."""
+import errno
 import json
 from pathlib import Path
 import subprocess
 
-from dma_profile import SYSFS, parse_profile
+from dma_profile import FEATURES, SYSFS, parse_profile
+from dma_matrix_case import stop_when_idle
 
 
 def main():
     control = SYSFS / 'dma_profile_control'
+    feature_control = SYSFS / 'dma_profile_features'
+    original_features = feature_control.read_text()
     schedstats = Path('/proc/sys/kernel/sched_schedstats')
     previous = schedstats.read_text().strip() if schedstats.exists() else None
     enabled = False
     try:
-        if previous is not None:
-            schedstats.write_text('1\n')
-        control.write_text('1\n')
-        enabled = True
-        subprocess.run(['./test_dma'], check=True, timeout=60)
-        control.write_text('0\n')
-        enabled = False
-        text = (SYSFS / 'dma_profile').read_text()
-        profile = parse_profile(text, previous is not None)
-        if not all(profile['engines'][name]['n'] for name in ('h2c', 'c2h')):
-            raise ValueError('No hardware transfers were measured')
-        if not sum(profile['locks'][f'engine_{name}']['n'] for name in ('h2c', 'c2h')):
-            raise ValueError('Concurrent DMA did not exercise engine-mutex tracing')
-        print(json.dumps(profile, indent=2))
-        print('PASS: PMON, kernel stages and native mutex contention verified')
+        for mode in ('all', 'stages', 'locks', 'pmon', 'memory'):
+            if previous is not None:
+                schedstats.write_text('1\n' if FEATURES[mode] & 2 else previous + '\n')
+            feature_control.write_text(str(FEATURES[mode]) + '\n')
+            control.write_text('1\n')
+            enabled = True
+            try:
+                feature_control.write_text('1\n')
+            except OSError as error:
+                if error.errno != errno.EBUSY:
+                    raise
+            else:
+                raise ValueError('Feature mask changed during an active epoch')
+            if mode == 'all':
+                command = ['./test_dma']
+            elif mode == 'memory':
+                # Includes failed pinning, WAIT retries, timeout and close/cancel.
+                command = ['./test_dma_async']
+            else:
+                command = ['./benchmark_dma_process', '--processes', '2', '--bytes', '4096',
+                           '--total-bytes', '1048576', '--mode', 'duplex', '--async', '--depth', '8']
+            subprocess.run(command, check=True, timeout=90)
+            stop_when_idle(control)
+            enabled = False
+            profile = parse_profile((SYSFS / 'dma_profile').read_text(), previous is not None,
+                                    (SYSFS / 'dma_profile_stages').read_text(),
+                                    (SYSFS / 'dma_memory').read_text())
+            if mode == 'all':
+                if not all(profile['engines'][name]['n'] for name in ('h2c', 'c2h')):
+                    raise ValueError('No hardware transfers were measured')
+                if not sum(profile['locks'][f'engine_{name}']['n'] for name in ('h2c', 'c2h')):
+                    raise ValueError('Concurrent DMA did not exercise engine-mutex tracing')
+            if FEATURES[mode] & 8:
+                if not profile['memory']['resources']['descriptor_bytes']['peak']:
+                    raise ValueError('No descriptor memory was measured')
+            print(json.dumps(dict(mode=mode, profile=profile), indent=2))
+            print(f'PASS: {mode} feature isolation and resource cleanup')
     finally:
         if enabled:
-            control.write_text('0\n')
+            stop_when_idle(control)
+        feature_control.write_text(original_features)
         if previous is not None:
             schedstats.write_text(previous + '\n')
 

@@ -138,3 +138,67 @@ python3 -m unittest discover -s tests -p test_dma_matrix.py -v
 
 PMON semantics: [AMD PG195 performance monitor control](https://docs.amd.com/r/en-US/pg195-pcie-dma/C2H-Channel-Performance-Monitor-Control-0xC0).
 CPU accounting: [Linux /proc documentation](https://docs.kernel.org/filesystems/proc.html).
+
+## Independent diagnostics and memory tradeoffs
+
+The existing `dma_profile_control` still starts/stops an idle epoch. Select
+features through `dma_profile_features` before starting: stages=1, locks=2,
+PMON=4, memory=8; masks may be combined, and the default is 15 (all).
+Active epochs and live requests reject feature changes. Stopped snapshots must
+be read before changing the feature mask. The bounded `dma_profile_stages` and
+`dma_memory` files supplement the original `dma_profile` snapshot.
+
+```sh
+sudo python3 tests/run_dma_matrix.py --processes 1,16 --sizes 4096,1048576 \
+    --depths 64 --modes h2c duplex --profile-modes stages locks pmon memory all \
+    --output /tmp/dma-tradeoffs
+```
+
+Each workload/repeat has one bare reference and one run per requested diagnostic
+mode. The seeded shuffle keeps each workload group together and randomizes the
+order inside it. `tradeoffs.csv`/`tradeoffs.md` compare elapsed time, p95 latency,
+throughput and memory costs without merging measurements from different modes.
+`memory.csv` contains per-category current/peak values plus fixed object sizes.
+Inactive diagnostic fields are unavailable, never fabricated as zero activity.
+
+Additional stages are prepare (aggregate), pin, DMA map, coherent descriptor
+allocation, engine mutex acquisition (including successful fast paths), engine
+hold, channel start to IRQ notification, notification to completion-wait return,
+retire (completion-wait return through stop/drain and IRQ synchronization), and
+release (teardown up to the final request free). Prepare contains pin/map/descriptor
+sub-stages; hold contains execution and retire. Do not add overlapping stages or
+percentiles. The IRQ saves one timestamp per terminal notification; histogram
+updates occur in process context. `irq_resume` includes an already-complete wait
+fast path and is not an isolated scheduler measurement. CPU timestamps cannot
+separate device finish from PCIe interrupt delivery; PMON measures device RUN duty.
+Failed preparation/acquisition and cancellation may have fewer stage samples;
+normal benchmark cells require expected counts for every measured stage.
+
+Memory counters follow successful allocations and their matching cleanup,
+including partial pinning and failed submissions. Quarantined requests retain
+their accounted resources until safe release; they do not disappear at timeout.
+Async quota remains reserved until results are reaped, while pinned buffers and
+DMA resources are released by the worker after execution. Pending request count
+and completed-result count have their own peaks. Memory profiling must retire
+all request/job references before the epoch can stop or reset.
+
+`kernel_accounted_bytes` measures the aggregate requested object, page-vector,
+and descriptor bytes plus logical SG entries. Category and aggregate peaks are
+observed at their own accounting hooks; category peaks need not be simultaneous.
+Allocator rounding, SG chaining slots, IOMMU page tables, SWIOTLB bounce storage,
+kernel thread stacks and workqueue infrastructure are not attributed. This is
+an accounted lower-level footprint, not complete physical RAM consumption.
+Pinned bytes count page references and can count aliases repeatedly; DMA mappings
+and quota are separate views of those buffers. Never add them to user RSS or
+claim they are new copies. Device/context/profiler sizes are requested struct
+sizes; profiler storage is fixed per device and exists even in bare runs.
+
+Native workers record page-aligned DMA buffer capacity, validation scratch bytes,
+and the benchmark's latency array separately. `/proc/self/smaps_rollup` provides
+RSS/PSS snapshots before the start gate and after profiling stops, before payload
+verification. Missing snapshots are unavailable. RSS sums count shared pages
+multiple times, whereas PSS apportions them. `maxrss_bytes` is the Linux process
+lifetime high-water mark through measurement end, including setup and warmup;
+summing those maxima is not a simultaneous system peak. Snapshots do not claim
+to capture transient RSS peaks inside the measured interval. VRAM exercised bytes
+are reused benchmark address regions, not an FPGA allocator or DDR utilization.
