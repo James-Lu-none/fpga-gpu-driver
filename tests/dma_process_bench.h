@@ -26,6 +26,9 @@ struct process_result {
     uint64_t last_submit_ns;
     uint64_t user_us, system_us, eagain, admission_ns;
     unsigned slots, peak, pid;
+    uint64_t buffer_bytes, scratch_bytes, latency_bytes, maxrss_bytes;
+    uint64_t rss_ready_bytes, pss_ready_bytes, rss_done_bytes, pss_done_bytes;
+    bool resident_available;
     uint64_t p50_ns, p95_ns;
     int error;
 };

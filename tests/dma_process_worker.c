@@ -9,6 +9,25 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+/* Read proportional/resident memory only outside the measured DMA window. */
+static bool resident_snapshot(uint64_t *rss, uint64_t *pss)
+{
+    FILE *stream = fopen("/proc/self/smaps_rollup", "r");
+    char line[256];
+    unsigned long long value;
+    bool have_rss = false, have_pss = false;
+    if (!stream) return false;
+    while (fgets(line, sizeof(line), stream)) {
+        if (sscanf(line, "Rss: %llu kB", &value) == 1) {
+            *rss = value * 1024; have_rss = true;
+        } else if (sscanf(line, "Pss: %llu kB", &value) == 1) {
+            *pss = value * 1024; have_pss = true;
+        }
+    }
+    fclose(stream);
+    return have_rss && have_pss;
+}
+
 static uint8_t pattern(unsigned worker, size_t offset)
 {
     return (uint8_t)((offset * 31) ^ (offset >> 8) ^ (offset >> 16) ^ (worker * 73 + 7));
@@ -34,6 +53,9 @@ static int prepare(struct process_state *s, unsigned worker)
         posix_memalign((void **)&s->scratch, page, o->bytes)) return -ENOMEM;
     s->latency = calloc(s->operations, sizeof(*s->latency));
     if (!s->latency) return -ENOMEM;
+    s->result.buffer_bytes = s->stride * s->result.slots;
+    s->result.scratch_bytes = o->bytes;
+    s->result.latency_bytes = s->operations * sizeof(*s->latency);
     s->fd = open("/dev/fpgagpu0", O_RDWR); /* No device FD is inherited from parent. */
     if (s->fd < 0) return -errno;
     for (size_t j = 0; j < o->bytes; ++j) s->scratch[j] = pattern(worker, j);
@@ -96,6 +118,7 @@ int process_worker(const struct process_options *options, unsigned index, int so
         (void)process_io(socket, &command, 1, true);
         goto out;
     }
+    s.result.resident_available = resident_snapshot(&s.result.rss_ready_bytes, &s.result.pss_ready_bytes);
     if (process_io(socket, &command, 1, true) ||
         process_io(socket, &command, 1, false) || command != 'G') {
         ret = -EPIPE;
@@ -106,6 +129,7 @@ int process_worker(const struct process_options *options, unsigned index, int so
     s.result.error = process_run_loop(&s);
     s.result.end_ns = process_now_ns();
     getrusage(RUSAGE_SELF, &after);
+    s.result.maxrss_bytes = (uint64_t)after.ru_maxrss * 1024;
     s.result.user_us = timeval_us(after.ru_utime) - timeval_us(before.ru_utime);
     s.result.system_us = timeval_us(after.ru_stime) - timeval_us(before.ru_stime);
     s.result.voluntary = after.ru_nvcsw - before.ru_nvcsw;
@@ -117,6 +141,7 @@ int process_worker(const struct process_options *options, unsigned index, int so
         ret = -EPIPE;
         goto out;
     }
+    s.result.resident_available &= resident_snapshot(&s.result.rss_done_bytes, &s.result.pss_done_bytes);
     /* Parent has stopped profiling/CPU accounting before any readback validation. */
     if (!s.result.error) s.result.error = verify(&s, index);
     ret = process_io(socket, &s.result, sizeof(s.result), true);

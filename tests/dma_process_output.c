@@ -54,12 +54,20 @@ void process_output(const struct process_options *o, struct process_result *resu
                "\"submission_ns\":%" PRIu64 ",\"drain_after_submit_ns\":%" PRIu64 ","
                "\"wall_ns\":%" PRIu64 ",\"p50_ns\":%" PRIu64 ",\"p95_ns\":%" PRIu64 ","
                "\"voluntary\":%" PRIu64 ",\"involuntary\":%" PRIu64 ",\"user_us\":%" PRIu64 ","
-               "\"system_us\":%" PRIu64 ",\"eagain\":%" PRIu64 ",\"admission_ns\":%" PRIu64 ",\"error\":%d}",
+               "\"system_us\":%" PRIu64 ",\"eagain\":%" PRIu64 ",\"admission_ns\":%" PRIu64 ",\"error\":%d",
                i ? "," : "", i, r->pid, r->completed, r->slots, r->peak,
                r->last_submit_ns >= r->start_ns ? r->last_submit_ns - r->start_ns : 0,
                r->end_ns >= r->last_submit_ns ? r->end_ns - r->last_submit_ns : 0,
                r->end_ns - r->start_ns, r->p50_ns, r->p95_ns, r->voluntary, r->involuntary,
                r->user_us, r->system_us, r->eagain, r->admission_ns, r->error);
+        printf(",\"buffer_bytes\":%" PRIu64 ",\"scratch_bytes\":%" PRIu64
+               ",\"latency_bytes\":%" PRIu64 ",\"maxrss_bytes\":%" PRIu64
+               ",\"resident_available\":%s,\"rss_ready_bytes\":%" PRIu64
+               ",\"pss_ready_bytes\":%" PRIu64 ",\"rss_done_bytes\":%" PRIu64
+               ",\"pss_done_bytes\":%" PRIu64 "}",
+               r->buffer_bytes, r->scratch_bytes, r->latency_bytes, r->maxrss_bytes,
+               r->resident_available ? "true" : "false", r->rss_ready_bytes,
+               r->pss_ready_bytes, r->rss_done_bytes, r->pss_done_bytes);
     }
     puts("]}");
 }
