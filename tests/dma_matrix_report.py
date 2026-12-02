@@ -2,10 +2,12 @@
 import csv
 import json
 import statistics
+from dma_submission_report import submission_summary
 
 
 def write_csv(path, rows):
     if not rows:
+        path.write_text('')  # Explicitly unavailable, never fabricated zero samples.
         return
     with path.open('w') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -22,11 +24,15 @@ def report(directory, records):
         c = result['config']
         identity = {key: c[key] for key in ('processes', 'bytes', 'mode', 'interface', 'depth', 'repeat', 'profiled')}
         row = dict(identity, total_bytes=c['total_bytes'], mib_s=result['aggregate_mib_s'],
+                   operations_per_process=c['total_bytes'] // c['processes'] // c['bytes'],
+                   submission_ns=result['submission_ns'],
+                   drain_after_submit_ns=result['drain_after_submit_ns'], wall_ns=result['wall_ns'],
                    p50_ns=result['latency_p50_ns'], p95_ns=result['latency_p95_ns'],
                    p99_ns=result['latency_p99_ns'], voluntary=result['voluntary'],
                    involuntary=result['involuntary'], user_us=result['user_us'], system_us=result['system_us'],
                    eagain=result['eagain'], admission_ns=result['admission_ns'],
                    min_slots=min(w['slots'] for w in result['workers']),
+                   max_slots=max(w['slots'] for w in result['workers']),
                    min_peak=min(w['peak'] for w in result['workers']),
                    max_peak=max(w['peak'] for w in result['workers']),
                    system_context_switches=result['cpu']['system_context_switches'])
@@ -52,8 +58,14 @@ def report(directory, records):
                        ('locks', locks), ('kernel-stages', stages), ('hardware', hardware)]:
         write_csv(directory / f'{name}.csv', rows)
 
+    if not any(c['profiled'] for c in cells):
+        (directory / 'summary.md').write_text(submission_summary(cells, metadata))
+        return
+
     lines = ['## DMA process matrix', '',
-             'Fixed aggregate bytes per cell; each process receives an equal share.',
+             ('Fixed operations per process; per-cell total bytes=N*M*size.'
+              if metadata['config'].get('operations_per_process') else
+              'Fixed aggregate bytes per cell; each process receives an equal share.'),
              'Bare performance and profiled diagnostics are separate runs. Percentiles in kernel-stages.csv are log2 upper bounds.',
              'All depth variants and per-process/per-CPU details are in CSV/JSON; tables select sync and the largest requested async depth.', '']
     lines += ['Tables use medians of per-run measurements across configured repetitions.', '']
