@@ -28,8 +28,8 @@ static int prepare(struct process_state *s, unsigned worker)
     s->operations = o->total_bytes / o->processes / o->bytes;
     s->result.slots = o->asynchronous ? o->depth : 1;
     if (s->result.slots > s->operations) s->result.slots = s->operations;
-    if (s->result.slots > FPGAGPU_DMA_ASYNC_MAX_BYTES / s->stride)
-        s->result.slots = FPGAGPU_DMA_ASYNC_MAX_BYTES / s->stride;
+    if (s->result.slots > PROCESS_CONTEXT_BYTES / s->stride)
+        s->result.slots = PROCESS_CONTEXT_BYTES / s->stride;
     if (posix_memalign((void **)&s->buffer, page, s->stride * s->result.slots) ||
         posix_memalign((void **)&s->scratch, page, o->bytes)) return -ENOMEM;
     s->latency = calloc(s->operations, sizeof(*s->latency));

@@ -39,7 +39,7 @@ static int options(int argc, char **argv, struct process_options *o)
         case 'p': o->processes = number(optarg, 64); break;
         case 'b': o->bytes = number(optarg, 8 * 1024 * 1024); break;
         case 't': o->total_bytes = number(optarg, 16ULL * 1024 * 1024 * 1024); break;
-        case 'd': o->depth = number(optarg, FPGAGPU_DMA_ASYNC_MAX_REQUESTS); break;
+        case 'd': o->depth = number(optarg, PROCESS_MAX_DEPTH); break;
         case 'w': o->warmup = number(optarg, 1000); break;
         case 'a': o->asynchronous = true; break;
         case 'c': o->controlled = true; break;
@@ -56,6 +56,12 @@ static int options(int argc, char **argv, struct process_options *o)
         default: return 2;
         }
     }
+#ifndef FPGAGPU_IOC_DMA_SUBMIT
+    if (o->asynchronous) {
+        fputs("This historical UAPI supports synchronous DMA only\n", stderr);
+        return 2;
+    }
+#endif
     if (optind != argc || !o->processes || o->bytes < 64 || o->bytes % 64 ||
         !o->depth || (!o->asynchronous && o->depth != 1) ||
         o->total_bytes % ((uint64_t)o->bytes * o->processes) ||

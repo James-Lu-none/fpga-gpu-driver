@@ -48,15 +48,25 @@ int process_dma(int fd, unsigned direction, uint64_t address, void *buffer, unsi
 int process_submit(int fd, uint64_t id, unsigned direction, uint64_t address,
                    void *buffer, unsigned bytes)
 {
+#ifdef FPGAGPU_IOC_DMA_SUBMIT
     struct fpgagpu_dma_submit input = {
         .transfer = {.direction = direction, .size = bytes, .ddr3_addr = address,
                      .host_vaddr = (uintptr_t)buffer}, .request_id = id,
     };
     return ioctl(fd, FPGAGPU_IOC_DMA_SUBMIT, &input) < 0 ? -errno : 0;
+#else
+    (void)fd; (void)id; (void)direction; (void)address; (void)buffer; (void)bytes;
+    return -EOPNOTSUPP;
+#endif
 }
 
 int process_reap(int fd, uint64_t id)
 {
+#ifdef FPGAGPU_IOC_DMA_WAIT
     struct fpgagpu_dma_wait output = {.request_id = id, .timeout_ms = 30000};
     return ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &output) < 0 ? -errno : output.status;
+#else
+    (void)fd; (void)id;
+    return -EOPNOTSUPP;
+#endif
 }
