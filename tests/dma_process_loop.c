@@ -8,7 +8,7 @@ int process_run_loop(struct process_state *state)
 {
     const struct process_options *o = state->options;
     struct process_result *r = &state->result;
-    uint64_t starts[FPGAGPU_DMA_ASYNC_MAX_REQUESTS], next = 0, candidate = 0;
+    uint64_t starts[PROCESS_MAX_DEPTH], next = 0, candidate = 0;
 
     while (r->completed < state->operations) {
         if (!o->asynchronous) {
@@ -18,7 +18,9 @@ int process_run_loop(struct process_state *state)
                                   state->address + direction * o->bytes,
                                   state->buffer, o->bytes);
             if (ret) return ret;
-            state->latency[r->completed++] = process_now_ns() - start;
+            uint64_t returned = process_now_ns();
+            state->latency[r->completed++] = returned - start;
+            if (r->completed == state->operations) r->last_submit_ns = returned;
             r->peak = 1;
             continue;
         }
@@ -37,6 +39,7 @@ int process_run_loop(struct process_state *state)
                 continue;
             }
             if (ret) return ret;
+            if (next + 1 == state->operations) r->last_submit_ns = process_now_ns();
             starts[slot] = candidate;
             r->admission_ns += attempt - candidate;
             candidate = 0;

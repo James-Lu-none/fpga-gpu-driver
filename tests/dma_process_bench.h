@@ -4,6 +4,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../include/uapi/fpgagpu_ioctl.h"
+
+/* Client buffer bounds also allow the same harness to build against old UAPI. */
+#ifdef FPGAGPU_DMA_ASYNC_MAX_REQUESTS
+#define PROCESS_MAX_DEPTH FPGAGPU_DMA_ASYNC_MAX_REQUESTS
+#define PROCESS_CONTEXT_BYTES FPGAGPU_DMA_ASYNC_MAX_BYTES
+#else
+#define PROCESS_MAX_DEPTH 64
+#define PROCESS_CONTEXT_BYTES (32ULL * 1024 * 1024)
+#endif
 
 struct process_options {
     unsigned processes, bytes, depth, warmup, mode;
@@ -13,6 +23,7 @@ struct process_options {
 
 struct process_result {
     uint64_t start_ns, end_ns, completed, voluntary, involuntary;
+    uint64_t last_submit_ns;
     uint64_t user_us, system_us, eagain, admission_ns;
     unsigned slots, peak, pid;
     uint64_t p50_ns, p95_ns;
