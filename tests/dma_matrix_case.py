@@ -94,6 +94,9 @@ def check_stats(before, after, expected, legacy=False):
 
 
 def run_cell(config, directory, executable, timeout=180):
+    legacy = config.get('legacy_sync', False)
+    if legacy and (config['interface'] != 'sync' or config['profiled']):
+        raise ValueError('Historical KMD allows bare synchronous workloads only')
     directory.mkdir(parents=True)
     command = [str(executable), '--controlled', '--processes', str(config['processes']),
                '--bytes', str(config['bytes']), '--total-bytes', str(config['total_bytes']),
@@ -102,9 +105,6 @@ def run_cell(config, directory, executable, timeout=180):
         command += ['--async']
     (directory / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
     native = NativeRun(command, directory)
-    legacy = config.get('legacy_sync', False)
-    if legacy and (config['interface'] != 'sync' or config['profiled']):
-        raise ValueError('Historical KMD allows bare synchronous workloads only')
     control = None if legacy else SYSFS / 'dma_profile_control'
     schedstats = Path('/proc/sys/kernel/sched_schedstats')
     previous = schedstats.read_text().strip() if schedstats.exists() else None

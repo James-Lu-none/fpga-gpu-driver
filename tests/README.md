@@ -73,6 +73,8 @@ ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &wait);
 For independent-process scaling, kernel lock contention and PMON hardware idle,
 see [the fixed-byte process matrix](DMA_MATRIX.md). The benchmark below retains
 the shorter existing thread-based regression comparison.
+For N processes each performing M operations and historical driver comparison,
+see [submission and full-batch completion](DMA_BATCH.md).
 
 After firmware and the module are loaded, on an otherwise idle board:
 
