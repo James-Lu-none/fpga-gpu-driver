@@ -372,7 +372,7 @@ int main(int argc, char **argv)
     const char *output = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--help")) {
-            printf("Usage: %s [--async [--depth 1..16]] [--iterations N] [--warmup N] [--csv PATH]\n", argv[0]);
+            printf("Usage: %s [--async [--depth 1..64]] [--iterations N] [--warmup N] [--csv PATH]\n", argv[0]);
             return 0;
         }
         if (!strcmp(argv[i], "--async")) { asynchronous = true; continue; }
@@ -387,7 +387,7 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 2; }
     }
     if (depth > FPGAGPU_DMA_ASYNC_MAX_REQUESTS || (depth_given && !asynchronous)) {
-        fprintf(stderr, "--depth requires --async and a value between 1 and 16\n");
+        fprintf(stderr, "--depth requires --async and a value between 1 and 64\n");
         return 2;
     }
     long page = sysconf(_SC_PAGESIZE);

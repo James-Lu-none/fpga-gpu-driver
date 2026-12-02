@@ -46,8 +46,8 @@ ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &wait);
 - IDs are nonzero, caller-chosen and unique within one open file until reaped.
   Different opens may use the same ID; dup/fork handles share one context.
   The driver does not isolate VRAM address ownership between contexts.
-- Each context allows 16 accepted requests and 32 MiB of charged page spans;
-  the device allows 64 requests and 128 MiB. Admission is reserved before pinning.
+- Each context allows 64 accepted requests and 32 MiB of charged page spans;
+  the device allows 4096 requests and 128 MiB. Admission is reserved before pinning.
   A full budget returns `EAGAIN`; duplicate IDs return `EEXIST`.
 - Completed results keep their quota reservation until WAIT consumes them,
   although DMA mappings and page pins are already released before completion.
@@ -69,6 +69,10 @@ ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &wait);
   unsafe-to-free mappings in quarantine and faults the physical channel.
 
 ## DMA benchmark
+
+For independent-process scaling, kernel lock contention and PMON hardware idle,
+see [the fixed-byte process matrix](DMA_MATRIX.md). The benchmark below retains
+the shorter existing thread-based regression comparison.
 
 After firmware and the module are loaded, on an otherwise idle board:
 
