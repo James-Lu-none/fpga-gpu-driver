@@ -131,6 +131,7 @@ static_assert(sizeof(struct xdma_desc) == 32);
 
 /* Forward declaration: this header needs a pointer, not the private layout. */
 struct fpgagpu_dma_request;
+struct fpgagpu_profile;
 
 /*
  * One object per physical channel, shared by all contexts.
@@ -176,6 +177,8 @@ struct fpgagpu_dev {
     struct workqueue_struct *dma_wq;
     unsigned int async_jobs;
     u64 async_reserved_bytes;
+    bool profile_enabled; /* opt-in; no timestamps or PMON reads when disabled */
+    struct fpgagpu_profile *profile;
 
     struct list_head ctx_list; /* open sessions, not queued DMA requests */
     spinlock_t ctx_lock;
