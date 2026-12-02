@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixed-byte strong-scaling matrix; each workload has bare and profiled passes."""
 import argparse
+import gzip
 from datetime import datetime, timezone
 import itertools
 import json
@@ -84,6 +85,16 @@ def main():
                     planned_cells=len(cells), cpu0_governor=None, completed_cells=0)
     cpuinfo = Path('/proc/cpuinfo').read_text()
     metadata['hypervisor_cpu_flag'] = 'hypervisor' in cpuinfo
+    metadata['kernel_accounting_config'] = None
+    for config_path in (Path('/proc/config.gz'), Path('/boot/config-' + platform.release())):
+        try:
+            config_text = (gzip.open(config_path, 'rt').read() if config_path.suffix == '.gz'
+                           else config_path.read_text())
+        except OSError:
+            continue
+        metadata['kernel_accounting_config'] = {key: key + '=y' in config_text for key in
+            ('CONFIG_SCHEDSTATS', 'CONFIG_IRQ_TIME_ACCOUNTING', 'CONFIG_VIRT_CPU_ACCOUNTING_GEN')}
+        break
     for name in ('sys_vendor', 'product_name'):
         path = Path('/sys/class/dmi/id') / name
         metadata['dmi_' + name] = path.read_text().strip() if path.exists() else None

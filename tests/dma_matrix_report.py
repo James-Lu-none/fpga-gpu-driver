@@ -13,7 +13,7 @@ def write_csv(path, rows):
 
 
 def report(directory, records):
-    cells, workers, cpus, locks, stages = [], [], [], [], []
+    cells, workers, cpus, locks, stages, hardware = [], [], [], [], [], []
     for result in records:
         c = result['config']
         identity = {key: c[key] for key in ('processes', 'bytes', 'mode', 'interface', 'depth', 'repeat', 'profiled')}
@@ -37,12 +37,15 @@ def report(directory, records):
             cpus.append(dict(identity, cpu=name, ticks=cpu['ticks'],
                              decreased_fields=','.join(cpu['decreased_fields']), **cpu['percent']))
         if kernel:
+            for name, sample in kernel['engines'].items():
+                hardware.append(dict(identity, engine=name, window_ns=kernel['window_ns'],
+                                     clock_hz=kernel['clock_hz'], **sample))
             for name, sample in kernel['locks'].items():
                 locks.append(dict(identity, lock=name, mean_ns=sample['ns'] / sample['n'] if sample['n'] else None, **sample))
             for name, sample in kernel['metrics'].items():
                 stages.append(dict(identity, metric=name, mean_ns=sample['ns'] / sample['n'] if sample['n'] else None, **sample))
     for name, rows in [('matrix', cells), ('workers', workers), ('cpu', cpus),
-                       ('locks', locks), ('kernel-stages', stages)]:
+                       ('locks', locks), ('kernel-stages', stages), ('hardware', hardware)]:
         write_csv(directory / f'{name}.csv', rows)
 
     lines = ['## DMA process matrix', '',

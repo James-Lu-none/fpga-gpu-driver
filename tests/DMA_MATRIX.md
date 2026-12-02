@@ -66,6 +66,7 @@ synchronous callers compete with workers for the same channel mutex.
 | `cpu.csv` | Whole-machine and per-CPU `/proc/stat` tick deltas, including User, Sys, Hardirq, Softirq, Idle, Iowait and Steal |
 | `locks.csv` | Native Linux contention events for metadata mutex, lifetime rwsem, channel mutexes, IRQ and pending-list spinlocks |
 | `kernel-stages.csv` | Public ioctl entry to DMA completion-wait return, time inside completion wait, and async enqueue-to-dequeue time |
+| `hardware.csv` | Per-engine PMON cycles/data beats, observation window, configured AXI clock, active/idle ratios and validity counters |
 | `results.jsonl` and per-cell files | All counters, PMON cycles/data beats, DMA validation snapshots, child output and errors |
 | `metadata.json` | Kernel, CPU count/affinity, clock tick rate, governor, virtualization hints, seed and grid |
 
