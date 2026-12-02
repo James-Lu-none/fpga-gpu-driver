@@ -1,4 +1,5 @@
 #include "../include/kmd/fpgagpu_core.h"
+#include "../include/kmd/fpgagpu_profile.h"
 #include <linux/refcount.h>
 
 /* Context/result ownership and pending/worker ownership are separate references. */
@@ -11,6 +12,7 @@ struct fpgagpu_dma_job {
 	refcount_t refs;
 	u64 id;
 	u64 charged_bytes;
+	u64 queued_ns;
 	int status;
 	bool cancelled;
 	bool reaping;
@@ -66,6 +68,9 @@ static void channel_work(struct work_struct *work)
 				       struct fpgagpu_dma_job, pending_node);
 		list_del_init(&job->pending_node);
 		spin_unlock(&engine->pending_lock);
+		if (job->queued_ns)
+			fpgagpu_profile_record(dev, PROFILE_QUEUE_WAIT + (engine - dev->dma),
+					      ktime_get_ns() - job->queued_ns);
 
 		/* No user virtual-address access here: SUBMIT already pinned/mapped it. */
 		down_read(&dev->io_sem);
@@ -140,7 +145,7 @@ void fpgagpu_dma_context_close(struct fpgagpu_context *ctx)
 }
 
 /* io_sem read side is held by the caller, through preparation and publication. */
-int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
+int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entered_ns)
 {
 	struct fpgagpu_dev *dev = ctx->dev;
 	struct fpgagpu_dma_submit input;
@@ -189,7 +194,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
 	mutex_unlock(&dev->dma_queue_lock);
 
 	/* Long-term pin rules exclude memory unsuitable for potentially queued DMA. */
-	ret = fpgagpu_dma_prepare(dev, &input.transfer, true, &job->request);
+	ret = fpgagpu_dma_prepare(dev, &input.transfer, true, entered_ns, &job->request);
 	if (ret)
 		goto out_uncharge;
 	mutex_lock(&dev->dma_queue_lock);
@@ -203,6 +208,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
 	list_add_tail(&job->context_node, &ctx->dma_requests);
 	refcount_inc(&job->refs); /* pending list/worker owns its own reference */
 	spin_lock(&engine->pending_lock);
+	job->queued_ns = fpgagpu_profile_now(dev);
 	list_add_tail(&job->pending_node, &engine->pending_list);
 	queue_work(dev->dma_wq, &engine->work);
 	spin_unlock(&engine->pending_lock);

@@ -58,6 +58,36 @@ void fpgagpu_profile_free(struct fpgagpu_dev *dev)
 	kvfree(dev->profile);
 }
 
+/* PG195: AUTO stops at the final STOP descriptor, independently of CPU wakeup. */
+void fpgagpu_profile_pmon_start(void __iomem *base)
+{
+	iowrite32(BIT(2) | BIT(1) | BIT(0), base + 0xc0); /* RUN, CLEAR, AUTO */
+}
+
+void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
+			     void __iomem *base, bool success)
+{
+	struct fpgagpu_profile *p = dev->profile;
+	u32 cycles_hi, cycles_lo, data_hi, data_lo;
+	u64 cycles, beats;
+
+	iowrite32(0, base + 0xc0);
+	cycles_hi = ioread32(base + 0xc8);
+	cycles_lo = ioread32(base + 0xc4);
+	data_hi = ioread32(base + 0xd0);
+	data_lo = ioread32(base + 0xcc);
+	cycles = ((u64)(cycles_hi & GENMASK(9, 0)) << 32) | cycles_lo;
+	beats = ((u64)(data_hi & GENMASK(9, 0)) << 32) | data_lo;
+	atomic64_inc(&p->transfers[channel]);
+	if (!success || cycles_hi == U32_MAX || data_hi == U32_MAX ||
+	    (cycles_hi & BIT(16)) || (data_hi & BIT(16)) || !cycles || !beats) {
+		atomic64_inc(&p->invalid[channel]);
+		return;
+	}
+	atomic64_add(cycles, &p->cycles[channel]);
+	atomic64_add(beats, &p->data_beats[channel]);
+}
+
 void fpgagpu_profile_shutdown(struct fpgagpu_dev *dev)
 {
 	unsigned int i;

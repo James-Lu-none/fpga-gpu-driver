@@ -52,5 +52,20 @@ int fpgagpu_profile_locks_start(struct fpgagpu_dev *dev);
 void fpgagpu_profile_locks_stop(struct fpgagpu_dev *dev);
 int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start);
 ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf);
+void fpgagpu_profile_pmon_start(void __iomem *base);
+void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
+			     void __iomem *base, bool success);
+
+static inline u64 fpgagpu_profile_now(struct fpgagpu_dev *dev)
+{
+	return READ_ONCE(dev->profile_enabled) ? ktime_get_ns() : 0;
+}
+
+static inline void fpgagpu_profile_record(struct fpgagpu_dev *dev,
+					 unsigned int metric, u64 ns)
+{
+	if (READ_ONCE(dev->profile_enabled))
+		fpgagpu_histogram_add(&dev->profile->metric[metric], ns);
+}
 
 #endif

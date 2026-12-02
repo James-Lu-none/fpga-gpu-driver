@@ -1,4 +1,5 @@
 #include "../include/kmd/fpgagpu_core.h"
+#include "../include/kmd/fpgagpu_profile.h"
 #include <linux/iopoll.h>
 #include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
@@ -58,6 +59,7 @@ static const struct fpgagpu_dma_config dma_configs[] = {
  * same transfer at different layers. None of them is a queue of user requests.
  */
 struct fpgagpu_dma_request {
+	u64 entered_ns;
 	struct fpgagpu_dev *owner;
 	struct pci_dev *pdev;
 	enum dma_data_direction direction;
@@ -348,6 +350,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	void __iomem *base = dev->dma_base + cfg->base;
 	unsigned long flags;
 	u32 status, count, irq_status;
+	u64 wait_start, wait_end;
 	long waited;
 	int ret, stop_ret;
 
@@ -376,6 +379,8 @@ static int request_run(struct fpgagpu_dev *dev,
 	dma_wmb();
 	req->active = true;
 	req->started = true;
+	if (req->entered_ns)
+		fpgagpu_profile_pmon_start(base);
 	iowrite32(CH_BUSY | CH_EVENTS, base + CH_CTRL);
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 
@@ -383,8 +388,14 @@ static int request_run(struct fpgagpu_dev *dev,
 	 * Sleep, not a register polling loop. Return >0 on completion, 0 on timeout,
 	 * or <0 on signal. msecs_to_jiffies converts ms to kernel timer ticks.
 	 */
+	wait_start = req->entered_ns ? ktime_get_ns() : 0;
 	waited = wait_for_completion_interruptible_timeout(&req->finished,
 							msecs_to_jiffies(DMA_TIMEOUT_MS));
+	if (wait_start) {
+		wait_end = ktime_get_ns();
+		fpgagpu_profile_record(dev, PROFILE_IRQ_WAIT + cfg->index, wait_end - wait_start);
+		fpgagpu_profile_record(dev, PROFILE_ENTER_WAIT + cfg->index, wait_end - req->entered_ns);
+	}
 	/* Retire the IRQ cookie before any resource can be released/reused. */
 	spin_lock_irqsave(&engine->irq_lock, flags);
 	req->armed = false;
@@ -409,6 +420,8 @@ static int request_run(struct fpgagpu_dev *dev,
 
 	/* Only this bounded stop/drain check polls; normal completion is IRQ-only. */
 	stop_ret = stop_channel(dev, cfg);
+	if (req->entered_ns)
+		fpgagpu_profile_pmon_end(dev, cfg->index, base, !ret && !stop_ret);
 	/* An IRQ may still hold req even after masking: wait before detaching/freeing it. */
 	synchronize_irq(dev->irq);
 	spin_lock_irqsave(&engine->irq_lock, flags);
@@ -437,7 +450,7 @@ static int request_run(struct fpgagpu_dev *dev,
 
 /* Must run in the submitting process, where host_vaddr belongs to current->mm. */
 int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
-			const struct fpgagpu_dma_param *param, bool longterm,
+			const struct fpgagpu_dma_param *param, bool longterm, u64 entered_ns,
 			struct fpgagpu_dma_request **result)
 {
 	const struct fpgagpu_dma_config *cfg;
@@ -457,6 +470,7 @@ int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
 	if (ret)
 		return ret;
 	build_descriptors(req, param->ddr3_addr);
+	req->entered_ns = entered_ns;
 	*result = req;
 	return 0;
 }
@@ -492,10 +506,10 @@ void fpgagpu_dma_release(struct fpgagpu_dma_request *req)
 
 /* Existing ioctl stays synchronous; sharing helpers does not change its ABI. */
 int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
-			 const struct fpgagpu_dma_param *param)
+			 const struct fpgagpu_dma_param *param, u64 entered_ns)
 {
 	struct fpgagpu_dma_request *req;
-	int ret = fpgagpu_dma_prepare(dev, param, false, &req);
+	int ret = fpgagpu_dma_prepare(dev, param, false, entered_ns, &req);
 
 	if (ret)
 		return ret;

@@ -1,6 +1,8 @@
 #include "../include/kmd/fpgagpu_core.h"
+#include "../include/kmd/fpgagpu_profile.h"
 
-static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned long arg,
+                                  u64 entered_ns)
 {
     struct fpgagpu_context *ctx = file->private_data;
     struct fpgagpu_dev *dev = ctx->dev;
@@ -11,7 +13,7 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
 
     switch (cmd) {
         case FPGAGPU_IOC_DMA_SUBMIT:
-            return fpgagpu_dma_submit(ctx, (void __user *)arg);
+            return fpgagpu_dma_submit(ctx, (void __user *)arg, entered_ns);
         case fpgagpu_IOC_DMA_TRANSFER: {
             struct fpgagpu_dma_param dma_param;
 
@@ -24,7 +26,7 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
                 return -EFAULT;
             }
 
-            return fpgagpu_dma_transfer(dev, &dma_param);
+            return fpgagpu_dma_transfer(dev, &dma_param, entered_ns);
         }
         
         case fpgagpu_IOC_SUBMIT_CMD: {
@@ -192,6 +194,7 @@ long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     struct fpgagpu_context *ctx = file->private_data;
     struct fpgagpu_dev *dev = ctx->dev;
     long ret;
+    u64 entered_ns = fpgagpu_profile_now(dev);
 
     /* Completed async results remain reapable after unbind; WAIT uses no MMIO. */
     if (cmd == FPGAGPU_IOC_DMA_WAIT)
@@ -204,10 +207,18 @@ long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
      */
     if (down_read_interruptible(&dev->io_sem))
         return -ERESTARTSYS;
+    /* An ioctl crossing an epoch boundary is excluded rather than mis-timed. */
+    if (!READ_ONCE(dev->profile_enabled))
+        entered_ns = 0;
+    else if (!entered_ns || entered_ns < dev->profile->start_ns) {
+        if (cmd == FPGAGPU_IOC_DMA_TRANSFER || cmd == FPGAGPU_IOC_DMA_SUBMIT)
+            atomic64_inc(&dev->profile->lost);
+        entered_ns = 0;
+    }
     if (dev->disconnected)
         ret = -ENODEV;
     else
-        ret = fpgagpu_dispatch_ioctl(file, cmd, arg);
+        ret = fpgagpu_dispatch_ioctl(file, cmd, arg, entered_ns);
     up_read(&dev->io_sem);
     return ret;
 }
