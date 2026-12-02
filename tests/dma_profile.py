@@ -19,6 +19,8 @@ def parse_profile(text, schedstats_enabled):
             result.update({key: int(value) for key, value in fields.items()})
     if result.get('enabled') != 0 or result.get('lost') != 0:
         raise ValueError('Profile is active or contention samples were lost')
+    if result.get('spin_all_slowpaths') != 1:
+        raise ValueError('Incomplete spinlock timing coverage')
     if len(result['locks']) != 8 or len(result['metrics']) != 6 or len(result['engines']) != 2:
         raise ValueError('Incomplete kernel profile snapshot')
     for group in ('locks', 'metrics', 'engines'):

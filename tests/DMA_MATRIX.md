@@ -80,9 +80,14 @@ result-collection ioctl; this driver has no DMA `write()` path. Kernel quantiles
 are log2 histogram **upper bounds**, while counts/sums/max are exact samples.
 
 Each profiled pass enables the existing native `lock:contention_begin/end`
-tracepoints, filtering by this device's actual lock addresses. `ns` is aggregate
-elapsed contention; `spin` is the elapsed optimistic/raw spinning phase, not
-pure CPU spin time. It can include interrupts, scheduling or guest preemption.
+tracepoints for this device's mutexes/rwsem. Linux 6.8 qspinlock events omit the
+short pending-bit path, so the four DMA spinlocks instead time a failed trylock
+through acquisition, with preemption disabled and the original IRQ state retained.
+Native spin events are excluded to avoid double counting. Uncontended spinlocks
+add no timing sample. This instrumentation is supported on non-RT kernels.
+`ns` is aggregate elapsed contention; `spin` is the elapsed optimistic/raw
+spinning phase, not pure CPU spin time. It can include interrupts, scheduling or
+guest preemption (raw DMA spin timing has preemption disabled).
 `sleep` and `rq` use scheduler sleep and runqueue counters during that same
 contention interval; they require CONFIG_SCHEDSTATS and the runtime sysctl.
 The runner enables/restores that sysctl. Missing accounting is blank, not zero.
@@ -94,6 +99,8 @@ Caller rusage excludes asynchronous kernel workers. Whole-system CPU ticks
 include workers, interrupt execution and unrelated activity. Tick accounting
 has limited resolution, especially for short large-packet cells. Zero-tick
 windows are blank; zero IRQ ticks do not prove that no IRQ CPU time was spent.
+Metadata and CPU CSV preserve CONFIG_IRQ_TIME_ACCOUNTING; when disabled the
+summary explicitly labels IRQ/Softirq CPU percentages as coarse tick sampling.
 Guest results also reflect virtualization and steal time. Keep the environment
 metadata with the numbers; pin CPUs or change the governor explicitly for
 separate controlled experiments, not silently in the benchmark.

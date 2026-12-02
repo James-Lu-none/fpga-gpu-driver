@@ -8,7 +8,7 @@ from run_dma_matrix import build_cells
 
 
 def profile_text(lost=0, invalid=0):
-    lines = [f'enabled=0 clock_hz=125000000 window_ns=1000000000 lost={lost} schedstats_config=1']
+    lines = [f'enabled=0 clock_hz=125000000 window_ns=1000000000 lost={lost} schedstats_config=1 spin_all_slowpaths=1']
     for name in ('metadata', 'io_sem', 'engine_h2c', 'engine_c2h', 'irq_h2c', 'irq_c2h', 'pending_h2c', 'pending_c2h'):
         lines.append(f'lock={name} n=0 ns=0 max=0 spin=0 sleep=0 rq=0 vcsw=0 ivcsw=0 fail=0')
     for prefix in ('ioctl_wait_', 'completion_wait_', 'queue_'):
@@ -42,7 +42,8 @@ class MatrixTests(unittest.TestCase):
         self.assertIsNone(parse_profile(profile_text(), False)['locks']['metadata']['sleep'])
 
     def test_lost_or_invalid_instrumentation_is_rejected(self):
-        for text in (profile_text(lost=1), profile_text(invalid=1)):
+        for text in (profile_text(lost=1), profile_text(invalid=1),
+                     profile_text().replace('spin_all_slowpaths=1', 'spin_all_slowpaths=0')):
             with self.assertRaises(ValueError):
                 parse_profile(text, True)
 

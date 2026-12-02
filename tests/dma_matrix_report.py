@@ -1,5 +1,6 @@
 """Flatten raw cells without mixing bare throughput and instrumented diagnostics."""
 import csv
+import json
 import statistics
 
 
@@ -13,6 +14,9 @@ def write_csv(path, rows):
 
 
 def report(directory, records):
+    metadata = json.loads((directory / 'metadata.json').read_text())
+    accounting = metadata.get('kernel_accounting_config') or {}
+    irq_accounting = accounting.get('CONFIG_IRQ_TIME_ACCOUNTING')
     cells, workers, cpus, locks, stages, hardware = [], [], [], [], [], []
     for result in records:
         c = result['config']
@@ -34,7 +38,7 @@ def report(directory, records):
         cells.append(row)
         workers.extend(dict(identity, **worker) for worker in result['workers'])
         for name, cpu in result['cpu']['cpus'].items():
-            cpus.append(dict(identity, cpu=name, ticks=cpu['ticks'],
+            cpus.append(dict(identity, cpu=name, ticks=cpu['ticks'], irq_time_accounting=irq_accounting,
                              decreased_fields=','.join(cpu['decreased_fields']), **cpu['percent']))
         if kernel:
             for name, sample in kernel['engines'].items():
@@ -53,6 +57,10 @@ def report(directory, records):
              'Bare performance and profiled diagnostics are separate runs. Percentiles in kernel-stages.csv are log2 upper bounds.',
              'All depth variants and per-process/per-CPU details are in CSV/JSON; tables select sync and the largest requested async depth.', '']
     lines += ['Tables use medians of per-run measurements across configured repetitions.', '']
+    if irq_accounting is False:
+        lines += ['DUT CONFIG_IRQ_TIME_ACCOUNTING=n: Hardirq/Softirq percentages use coarse tick sampling; zero is not proof of zero IRQ execution time.', '']
+    elif irq_accounting is None:
+        lines += ['Kernel IRQ time-accounting configuration is unavailable; interpret IRQ CPU percentages as tick-based observations.', '']
     variants = {(c['interface'], c['depth']) for c in cells}
     maximum = max(depth for interface, depth in variants if interface == 'async')
     selected = [c for c in cells if c['interface'] == 'sync' or c['depth'] == maximum]
@@ -79,7 +87,7 @@ def report(directory, records):
                          f'{(speed / prof_speed - 1) * 100:+.1f}% | {idle[0]:.1f}% | {idle[1]:.1f}% |')
         lines.append('')
     lines += ['Profiling changes timing; reported hardware idle is PMON RUN duty over the profiled window, using the configured AXI clock.',
-              'Lock durations cover native contention events, not uncontended acquisition/hold costs; zero events means none observed.',
+              'Mutex/rwsem timings use native events. DMA spinlocks time failed trylock through acquisition, including the short qspinlock pending path. Hold time is excluded.',
               'Mutex sleep/runqueue fields require enabled scheduler statistics; unavailable fields are blank, not zero.',
               'Caller CPU excludes async kernel workers; whole-system/per-CPU /proc/stat includes them and background activity.',
               'CPU percentages are tick-quantized; zero-tick windows are unavailable. Results are observational; no speed threshold.']
