@@ -59,7 +59,7 @@ static void channel_work(struct work_struct *work)
 	struct fpgagpu_dma_job *job;
 
 	for (;;) {
-		spin_lock(&engine->pending_lock);
+		fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma));
 		if (list_empty(&engine->pending_list)) {
 			spin_unlock(&engine->pending_lock);
 			return;
@@ -207,7 +207,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	}
 	list_add_tail(&job->context_node, &ctx->dma_requests);
 	refcount_inc(&job->refs); /* pending list/worker owns its own reference */
-	spin_lock(&engine->pending_lock);
+	fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma));
 	job->queued_ns = fpgagpu_profile_now(dev);
 	list_add_tail(&job->pending_node, &engine->pending_list);
 	queue_work(dev->dma_wq, &engine->work);

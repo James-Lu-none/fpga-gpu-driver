@@ -121,6 +121,12 @@ int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start)
 		ret = -EBUSY;
 		goto out;
 	}
+	/* With no jobs left, only the workers' final empty-list check can remain. */
+	flush_workqueue(dev->dma_wq);
+	if (start && IS_ENABLED(CONFIG_PREEMPT_RT)) {
+		ret = -EOPNOTSUPP; /* spinlock_t is sleepable on RT kernels. */
+		goto out;
+	}
 	if (!start) {
 		fpgagpu_profile_shutdown(dev);
 		goto out;
@@ -162,7 +168,7 @@ ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf)
 
 	down_read(&dev->io_sem);
 	window = p->start_ns ? (p->end_ns ?: ktime_get_ns()) - p->start_ns : 0;
-	n = sysfs_emit(buf, "enabled=%u clock_hz=%lu window_ns=%llu lost=%lld schedstats_config=%u\n",
+	n = sysfs_emit(buf, "enabled=%u clock_hz=%lu window_ns=%llu lost=%lld schedstats_config=%u spin_all_slowpaths=1\n",
 		dev->profile_enabled, profile_clock_hz, window,
 		atomic64_read(&p->lost), IS_ENABLED(CONFIG_SCHEDSTATS));
 	for (i = 0; i < FPGAGPU_PROFILE_LOCKS; ++i) {

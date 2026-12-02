@@ -60,7 +60,7 @@ static void contention_begin(void *data, void *lock, unsigned int flags)
 	u64 now;
 	int index;
 
-	if (!READ_ONCE(dev->profile_enabled) || (index = lock_index(p, lock)) < 0)
+	if (!READ_ONCE(dev->profile_enabled) || (index = lock_index(p, lock)) < 0 || index >= 4)
 		return;
 	now = ktime_get_ns();
 	raw_spin_lock_irqsave(&p->pending_lock, irqflags);
@@ -96,7 +96,7 @@ static void contention_end(void *data, void *lock, int ret)
 	u64 now;
 	int index;
 
-	if (!READ_ONCE(dev->profile_enabled) || (index = lock_index(p, lock)) < 0)
+	if (!READ_ONCE(dev->profile_enabled) || (index = lock_index(p, lock)) < 0 || index >= 4)
 		return;
 	now = ktime_get_ns();
 	raw_spin_lock_irqsave(&p->pending_lock, flags);
@@ -119,6 +119,31 @@ static void contention_end(void *data, void *lock, int ret)
 	atomic64_add(current->nivcsw - sample.involuntary, &result->involuntary);
 	if (ret)
 		atomic64_inc(&result->failures);
+}
+
+/*
+ * Native qspinlock traces omit its short pending-bit path on Linux 6.8.
+ * Time every failed trylock instead, with preemption disabled through acquire.
+ * The extra preempt nesting is balanced here; normal unlock releases the lock's
+ * own nesting. IRQs retain the calling site's original enabled/disabled state.
+ */
+void fpgagpu_profile_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
+			       unsigned int index)
+{
+	struct fpgagpu_lock_profile *result = &dev->profile->locks[index];
+	u64 start, elapsed;
+
+	preempt_disable();
+	if (spin_trylock(lock)) {
+		preempt_enable();
+		return;
+	}
+	start = ktime_get_ns();
+	spin_lock(lock);
+	elapsed = ktime_get_ns() - start;
+	fpgagpu_histogram_add(&result->wait, elapsed);
+	atomic64_add(elapsed, &result->spin_ns);
+	preempt_enable();
 }
 
 int fpgagpu_profile_locks_start(struct fpgagpu_dev *dev)

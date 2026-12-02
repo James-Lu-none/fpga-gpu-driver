@@ -55,6 +55,27 @@ ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf);
 void fpgagpu_profile_pmon_start(void __iomem *base);
 void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
 			     void __iomem *base, bool success);
+void fpgagpu_profile_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
+			       unsigned int index);
+
+static inline void fpgagpu_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
+				     unsigned int index)
+{
+	if (unlikely(READ_ONCE(dev->profile_enabled)))
+		fpgagpu_profile_spin_lock(dev, lock, index);
+	else
+		spin_lock(lock);
+}
+
+/* Preserve the caller's IRQ state exactly like spin_lock_irqsave(). */
+#define fpgagpu_spin_lock_irqsave(dev, lock, flags, index) do { \
+	if (unlikely(READ_ONCE((dev)->profile_enabled))) { \
+		local_irq_save(flags); \
+		fpgagpu_profile_spin_lock(dev, lock, index); \
+	} else { \
+		spin_lock_irqsave(lock, flags); \
+	} \
+} while (0)
 
 static inline u64 fpgagpu_profile_now(struct fpgagpu_dev *dev)
 {

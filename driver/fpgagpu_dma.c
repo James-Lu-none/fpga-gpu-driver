@@ -310,7 +310,8 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 		 * uses the same form so this IRQ cannot interrupt it while it owns the lock.
 		 * spin_unlock_irqrestore() restores the previous local IRQ state in flags.
 		 */
-		spin_lock_irqsave(&engine->irq_lock, flags);
+		fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
+				       4 + (engine - dev->dma));
 		req = engine->active;
 		if (!req || !req->armed)
 			goto out_unlock;
@@ -362,7 +363,8 @@ static int request_run(struct fpgagpu_dev *dev,
 	if (status & CH_BUSY)
 		return -EBUSY;
 
-	spin_lock_irqsave(&engine->irq_lock, flags);
+	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
+				       4 + (engine - dev->dma));
 	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
 	/* Drop old latched events before publishing the new IRQ/request association. */
@@ -397,7 +399,8 @@ static int request_run(struct fpgagpu_dev *dev,
 		fpgagpu_profile_record(dev, PROFILE_ENTER_WAIT + cfg->index, wait_end - req->entered_ns);
 	}
 	/* Retire the IRQ cookie before any resource can be released/reused. */
-	spin_lock_irqsave(&engine->irq_lock, flags);
+	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
+				       4 + (engine - dev->dma));
 	req->armed = false;
 	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
@@ -424,7 +427,8 @@ static int request_run(struct fpgagpu_dev *dev,
 		fpgagpu_profile_pmon_end(dev, cfg->index, base, !ret && !stop_ret);
 	/* An IRQ may still hold req even after masking: wait before detaching/freeing it. */
 	synchronize_irq(dev->irq);
-	spin_lock_irqsave(&engine->irq_lock, flags);
+	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
+				       4 + (engine - dev->dma));
 	engine->active = NULL;
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 	if (stop_ret) {
