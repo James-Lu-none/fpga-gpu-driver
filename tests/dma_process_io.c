@@ -2,6 +2,8 @@
 #include "dma_process_bench.h"
 #include "../include/uapi/fpgagpu_ioctl.h"
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -9,7 +11,10 @@
 uint64_t process_now_ns(void)
 {
     struct timespec time;
-    if (clock_gettime(CLOCK_MONOTONIC, &time)) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &time)) {
+        perror("clock_gettime");
+        exit(EXIT_FAILURE);
+    }
     return (uint64_t)time.tv_sec * 1000000000ULL + time.tv_nsec;
 }
 

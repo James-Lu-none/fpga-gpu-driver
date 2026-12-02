@@ -88,6 +88,7 @@ int process_worker(const struct process_options *options, unsigned index, int so
                               .address = (uint64_t)index * 2 * options->bytes};
     struct rusage before, after;
     char command = 'R';
+    s.result.pid = (unsigned)getpid();
     int ret = prepare(&s, index);
     if (ret) {
         fprintf(stderr, "worker %u prepare: %s\n", index, strerror(-ret));

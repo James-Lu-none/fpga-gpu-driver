@@ -14,7 +14,8 @@ struct process_options {
 struct process_result {
     uint64_t start_ns, end_ns, completed, voluntary, involuntary;
     uint64_t user_us, system_us, eagain, admission_ns;
-    unsigned slots, peak;
+    unsigned slots, peak, pid;
+    uint64_t p50_ns, p95_ns;
     int error;
 };
 
