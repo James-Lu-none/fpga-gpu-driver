@@ -7,6 +7,7 @@ struct fpgagpu_dma_job {
 	struct list_head pending_node;
 	struct list_head context_node;
 	struct fpgagpu_context *ctx;
+	struct fpgagpu_dev *dev;
 	struct fpgagpu_dma_request *request;
 	struct completion done;
 	refcount_t refs;
@@ -16,12 +17,17 @@ struct fpgagpu_dma_job {
 	int status;
 	bool cancelled;
 	bool reaping;
+	bool memory_profiled;
+	bool result_counted;
 };
 
 static void job_put(struct fpgagpu_dma_job *job)
 {
-	if (refcount_dec_and_test(&job->refs))
+	if (refcount_dec_and_test(&job->refs)) {
+		if (job->memory_profiled)
+			fpgagpu_memory_change(job->dev, MEM_JOB, -(s64)sizeof(*job));
 		kfree(job);
+	}
 }
 
 /* Caller holds dma_queue_lock; completion metadata remains charged until reaped. */
@@ -33,10 +39,14 @@ static void job_uncharge(struct fpgagpu_dma_job *job)
 	ctx->dma_reserved_bytes -= job->charged_bytes;
 	ctx->dev->async_jobs--;
 	ctx->dev->async_reserved_bytes -= job->charged_bytes;
+	if (job->memory_profiled)
+		fpgagpu_memory_change(ctx->dev, MEM_RESERVED, -(s64)job->charged_bytes);
 }
 
 static void job_retire(struct fpgagpu_dma_job *job)
 {
+	if (job->result_counted)
+		fpgagpu_memory_change(job->ctx->dev, MEM_RESULTS, -1);
 	list_del_init(&job->context_node);
 	job_uncharge(job);
 }
@@ -67,6 +77,8 @@ static void channel_work(struct work_struct *work)
 		job = list_first_entry(&engine->pending_list,
 				       struct fpgagpu_dma_job, pending_node);
 		list_del_init(&job->pending_node);
+		if (job->memory_profiled)
+			fpgagpu_memory_change(dev, MEM_PENDING, -1);
 		spin_unlock(&engine->pending_lock);
 		if (job->queued_ns)
 			fpgagpu_profile_record(dev, PROFILE_QUEUE_WAIT + (engine - dev->dma),
@@ -85,6 +97,10 @@ static void channel_work(struct work_struct *work)
 		up_read(&dev->io_sem);
 
 		/* Publish only after stop/drain and resource cleanup; wakes all WAITers. */
+		if (job->memory_profiled) {
+			fpgagpu_memory_change(dev, MEM_RESULTS, 1);
+			job->result_counted = true;
+		}
 		complete_all(&job->done);
 		job_put(job);
 	}
@@ -166,6 +182,10 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	if (!job)
 		return -ENOMEM;
 	job->ctx = ctx;
+	job->dev = dev;
+	job->memory_profiled = fpgagpu_profile_has(dev, FPGAGPU_PROFILE_MEMORY);
+	if (job->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_JOB, sizeof(*job));
 	job->id = input.request_id;
 	/* Charge whole pinned pages, including partial-page overhead. */
 	job->charged_bytes = PAGE_ALIGN((u64)offset_in_page(input.transfer.host_vaddr) +
@@ -191,6 +211,8 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	ctx->dma_reserved_bytes += job->charged_bytes;
 	dev->async_jobs++;
 	dev->async_reserved_bytes += job->charged_bytes;
+	if (job->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_RESERVED, job->charged_bytes);
 	mutex_unlock(&dev->dma_queue_lock);
 
 	/* Long-term pin rules exclude memory unsuitable for potentially queued DMA. */
@@ -209,6 +231,8 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	refcount_inc(&job->refs); /* pending list/worker owns its own reference */
 	fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma));
 	job->queued_ns = fpgagpu_profile_now(dev);
+	if (job->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_PENDING, 1);
 	list_add_tail(&job->pending_node, &engine->pending_list);
 	queue_work(dev->dma_wq, &engine->work);
 	spin_unlock(&engine->pending_lock);

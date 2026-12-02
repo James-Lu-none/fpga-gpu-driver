@@ -22,6 +22,17 @@ enum fpgagpu_profile_metric {
 	PROFILE_QUEUE_WAIT = 4,
 };
 
+/* Requested/logical bytes, not allocator resident pages. Aliases are separate. */
+enum fpgagpu_memory_metric {
+	MEM_REQUEST, MEM_JOB, MEM_PAGE_VECTOR, MEM_SG_ENTRIES, MEM_DESCRIPTORS,
+	MEM_KERNEL_TOTAL, MEM_PINNED, MEM_MAPPED, MEM_RESERVED,
+	MEM_PENDING, MEM_RESULTS, FPGAGPU_MEMORY_METRICS,
+};
+
+struct fpgagpu_memory_counter {
+	atomic64_t live, peak;
+};
+
 struct fpgagpu_histogram {
 	atomic64_t count, total_ns, max_ns;
 	atomic64_t buckets[FPGAGPU_PROFILE_BUCKETS];
@@ -40,6 +51,8 @@ struct fpgagpu_lock_pending {
 };
 
 struct fpgagpu_profile {
+	struct fpgagpu_memory_counter memory[FPGAGPU_MEMORY_METRICS];
+	atomic64_t memory_invalid;
 	struct fpgagpu_histogram metric[FPGAGPU_PROFILE_METRICS];
 	struct fpgagpu_lock_profile locks[FPGAGPU_PROFILE_LOCKS];
 	struct fpgagpu_lock_pending pending[FPGAGPU_PROFILE_PENDING];
@@ -65,6 +78,10 @@ void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
 			     void __iomem *base, bool success);
 void fpgagpu_profile_spin_lock(struct fpgagpu_dev *dev, spinlock_t *lock,
 			       unsigned int index);
+
+void fpgagpu_memory_change(struct fpgagpu_dev *dev, unsigned int metric, s64 delta);
+bool fpgagpu_memory_busy(struct fpgagpu_dev *dev);
+ssize_t fpgagpu_memory_show(struct fpgagpu_dev *dev, char *buf);
 
 static inline bool fpgagpu_profile_has(struct fpgagpu_dev *dev, unsigned int feature)
 {

@@ -60,6 +60,10 @@ static const struct fpgagpu_dma_config dma_configs[] = {
  */
 struct fpgagpu_dma_request {
 	u64 entered_ns;
+	bool memory_profiled;
+	size_t page_vector_bytes;
+	size_t sg_entry_bytes;
+	size_t mapped_bytes;
 	struct fpgagpu_dev *owner;
 	struct pci_dev *pdev;
 	enum dma_data_direction direction;
@@ -99,22 +103,38 @@ static void request_release(struct fpgagpu_dma_request *req)
 	if (WARN_ON_ONCE(req->active))
 		return;
 
-	if (req->descs)
+	if (req->descs) {
 		dma_free_coherent(&req->pdev->dev, req->desc_bytes,
 				  req->descs, req->desc_dma);
+		if (req->memory_profiled)
+			fpgagpu_memory_change(req->owner, MEM_DESCRIPTORS, -(s64)req->desc_bytes);
+	}
 	/* Undo DMA mapping before freeing the SG metadata or unpinning its pages. */
-	if (req->mapped)
+	if (req->mapped) {
 		dma_unmap_sgtable(&req->pdev->dev, &req->sgt, req->direction, 0);
-	if (req->sg_allocated)
+		if (req->memory_profiled)
+			fpgagpu_memory_change(req->owner, MEM_MAPPED, -(s64)req->mapped_bytes);
+	}
+	if (req->sg_allocated) {
 		sg_free_table(&req->sgt);
+		if (req->memory_profiled)
+			fpgagpu_memory_change(req->owner, MEM_SG_ENTRIES, -(s64)req->sg_entry_bytes);
+	}
 	/* Pair each successful pin with an unpin; mark possible device writes dirty. */
-	if (req->nr_pages)
+	if (req->nr_pages) {
 		unpin_user_pages_dirty_lock(req->pages, req->nr_pages,
 			req->started && req->direction == DMA_FROM_DEVICE);
+		if (req->memory_profiled)
+			fpgagpu_memory_change(req->owner, MEM_PINNED, -(s64)req->nr_pages * PAGE_SIZE);
+	}
 	/* kvmalloc_array may use kmalloc or vmalloc; kvfree handles either result. */
 	kvfree(req->pages);
+	if (req->memory_profiled && req->pages)
+		fpgagpu_memory_change(req->owner, MEM_PAGE_VECTOR, -(s64)req->page_vector_bytes);
 	pci_dev_put(req->pdev);
 	atomic64_dec(&req->owner->live_dma_requests);
+	if (req->memory_profiled)
+		fpgagpu_memory_change(req->owner, MEM_REQUEST, -(s64)sizeof(*req));
 	kfree(req);
 }
 
@@ -140,6 +160,9 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	if (!req)
 		return -ENOMEM;
 	req->owner = dev;
+	req->memory_profiled = fpgagpu_profile_has(dev, FPGAGPU_PROFILE_MEMORY);
+	if (req->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_REQUEST, sizeof(*req));
 	atomic64_inc(&dev->live_dma_requests);
 	/* Hold the PCI software object until all DMA allocations/mappings are undone. */
 	req->pdev = pci_dev_get(dev->pci_dev);
@@ -150,6 +173,10 @@ static int request_prepare(struct fpgagpu_dev *dev,
 		ret = -ENOMEM;
 		goto out_release;
 	}
+
+	req->page_vector_bytes = nr_pages * sizeof(*req->pages);
+	if (req->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_PAGE_VECTOR, req->page_vector_bytes);
 
 	/*
 	 * PAGE_MASK rounds down to a page boundary. Pin the backing pages so their
@@ -165,6 +192,8 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	}
 	/* Record partial success too, so request_release unpins exactly those pages. */
 	req->nr_pages = pinned;
+	if (req->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_PINNED, (u64)pinned * PAGE_SIZE);
 	if (pinned != nr_pages) {
 		ret = -EFAULT;
 		goto out_release;
@@ -176,6 +205,10 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	if (ret)
 		goto out_release;
 	req->sg_allocated = true;
+	/* Logical SG entries exclude allocator padding and chaining slots. */
+	req->sg_entry_bytes = req->sgt.orig_nents * sizeof(struct scatterlist);
+	if (req->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_SG_ENTRIES, req->sg_entry_bytes);
 
 	/*
 	 * DMA API supplies device-visible addresses and cache/IOMMU handling.
@@ -185,6 +218,9 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	if (ret)
 		goto out_release;
 	req->mapped = true;
+	req->mapped_bytes = param->size;
+	if (req->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_MAPPED, req->mapped_bytes);
 
 	req->desc_bytes = req->sgt.nents * sizeof(*req->descs);
 	/* Returns a CPU pointer and a separate DMA address for the same descriptor RAM. */
@@ -194,6 +230,8 @@ static int request_prepare(struct fpgagpu_dev *dev,
 		ret = -ENOMEM;
 		goto out_release;
 	}
+	if (req->memory_profiled)
+		fpgagpu_memory_change(dev, MEM_DESCRIPTORS, req->desc_bytes);
 	/* Output parameter: publish ownership to the caller only after full success. */
 	*result = req;
 	return 0;

@@ -141,6 +141,11 @@ int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start)
 	}
 	/* With no jobs left, only the workers' final empty-list check can remain. */
 	flush_workqueue(dev->dma_wq);
+	/* A reaper or a finishing worker may still hold the last job reference. */
+	if (fpgagpu_memory_busy(dev)) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (start && (dev->profile_features & FPGAGPU_PROFILE_LOCKS_ON) &&
 	    IS_ENABLED(CONFIG_PREEMPT_RT)) {
 		ret = -EOPNOTSUPP; /* spinlock_t is sleepable on RT kernels. */
