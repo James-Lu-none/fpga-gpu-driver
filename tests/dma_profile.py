@@ -21,6 +21,13 @@ def parse_profile(text, schedstats_enabled):
         raise ValueError('Profile is active or contention samples were lost')
     if len(result['locks']) != 8 or len(result['metrics']) != 6 or len(result['engines']) != 2:
         raise ValueError('Incomplete kernel profile snapshot')
+    for group in ('locks', 'metrics', 'engines'):
+        if any(value < 0 for sample in result[group].values() for value in sample.values()):
+            raise ValueError('Negative/reset kernel profile counter')
+    for sample in result['metrics'].values():
+        if (sample['max'] > sample['ns'] or sample['p50_hi'] > sample['p95_hi'] or
+                not sample['n'] and any(sample[key] for key in ('ns', 'max', 'p50_hi', 'p95_hi'))):
+            raise ValueError('Inconsistent kernel latency histogram')
     window = result['window_ns'] / 1e9
     clock = result['clock_hz']
     if window <= 0 or clock <= 0:
