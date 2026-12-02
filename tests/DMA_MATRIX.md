@@ -1,0 +1,132 @@
+# DMA process scaling and contention
+
+`benchmark_dma_process` forks independent processes. Each child opens its own
+device context and owns its buffers; processes do not share a device fd. The
+parent coordinates setup, the measured window, and validation through sockets.
+No payload checking, H2C readback, warmup or result sorting is in the measured
+window. Child buffers are allocated and touched before the start gate.
+
+```sh
+make -C tests benchmark_dma_process
+sudo python3 tests/run_dma_matrix.py --extra-processes 32,64 --output /tmp/dma-matrix
+```
+
+Run after firmware/module initialization, with no other device users. This
+overwrites VRAM starting at zero, in disjoint per-process H2C/C2H regions.
+The largest supported grid (64 processes, 8 MiB requests) occupies 1 GiB of VRAM.
+Use a new output directory for each run; previous measurements are preserved.
+`--dry-run` prints the complete configuration without accessing hardware.
+
+The default grid covers 1/2/4/8/16 processes, 256 B/4 KiB/1 MiB requests, H2C,
+C2H and duplex, with synchronous calls and async depths 1/8/64. Every cell moves
+exactly **32 MiB total across all processes**, equally divided. Duplex alternates
+H2C and C2H operations in each process, using independent VRAM regions; its
+throughput sums both directions. It has no implicit H2C-to-C2H dependency.
+
+`--extra-processes 32,64` adds both counts for 256 B and 4 KiB only: 456 cells
+including paired profiling passes. This is explicit partial coverage, not a
+full 64-process large-transfer grid. To include those counts at every size:
+
+```sh
+sudo python3 tests/run_dma_matrix.py --processes 1,2,4,8,16,32,64 \
+    --total-bytes 134217728 --repeats 3 --output /tmp/dma-matrix-full
+```
+
+Total bytes must divide equally into processes and request sizes; duplex needs
+an even operation count per process. Repetitions preserve the byte budget.
+The seeded order randomizes workload pairs and the order of bare/profiled
+passes within each pair. Do repeated runs on the same environment before
+attributing small differences to an implementation change.
+
+## Depth and admission
+
+The KMD allows 64 accepted-but-unreaped requests per context (4096 per device).
+The separate page-span budgets remain 32 MiB/context and 128 MiB/device. These
+protect pinned memory; increasing request count does not remove byte limits.
+Completed results still occupy request slots until WAIT consumes them.
+
+The native client caps buffer slots by requested depth, operations per process
+and the per-context byte budget. `slots` and `peak` report the actual client
+limit and maximum accepted-but-unreaped count. Neither is the instantaneous
+length of the kernel `pending_list`. For example, 1 MiB requests cannot fill
+64 slots under the 32 MiB context budget; a fixed 32 MiB workload divided among
+16 processes provides only two operations per process.
+
+On `EAGAIN`, a client reaps accepted work to release quota, or sleeps briefly if
+it has none. `eagain` and `admission_ns` expose this backpressure. There is no
+hardware polling. The driver uses one FIFO worker per physical direction;
+synchronous callers compete with workers for the same channel mutex.
+
+## Metrics and their boundaries
+
+| Output | Meaning |
+| --- | --- |
+| `matrix.csv` | Aggregate bytes divided by earliest child start to latest child end; exact pooled user latency p50/p95/p99, caller CPU/context switches and per-engine idle |
+| `workers.csv` | Per-PID operations, actual depth/peak, elapsed time, latency, User/Sys time, voluntary/involuntary context switches and admission pressure |
+| `cpu.csv` | Whole-machine and per-CPU `/proc/stat` tick deltas, including User, Sys, Hardirq, Softirq, Idle, Iowait and Steal |
+| `locks.csv` | Native Linux contention events for metadata mutex, lifetime rwsem, channel mutexes, IRQ and pending-list spinlocks |
+| `kernel-stages.csv` | Public ioctl entry to DMA completion-wait return, time inside completion wait, and async enqueue-to-dequeue time |
+| `results.jsonl` and per-cell files | All counters, PMON cycles/data beats, DMA validation snapshots, child output and errors |
+| `metadata.json` | Kernel, CPU count/affinity, clock tick rate, governor, virtualization hints, seed and grid |
+
+User latency measures a complete sync ioctl, or async first SUBMIT attempt to
+successful WAIT reap. Async latency includes admission, queueing and result
+collection delay; it is not raw hardware latency. Kernel `ioctl_wait_*` starts
+at the submitting DMA_TRANSFER/DMA_SUBMIT ioctl entry and ends when the engine's
+completion wait returns (possibly in a worker). It excludes stop/drain and final
+cleanup. `completion_wait_*` measures just that wait. WAIT itself is a separate
+result-collection ioctl; this driver has no DMA `write()` path. Kernel quantiles
+are log2 histogram **upper bounds**, while counts/sums/max are exact samples.
+
+Each profiled pass enables the existing native `lock:contention_begin/end`
+tracepoints, filtering by this device's actual lock addresses. `ns` is aggregate
+elapsed contention; `spin` is the elapsed optimistic/raw spinning phase, not
+pure CPU spin time. It can include interrupts, scheduling or guest preemption.
+`sleep` and `rq` use scheduler sleep and runqueue counters during that same
+contention interval; they require CONFIG_SCHEDSTATS and the runtime sysctl.
+The runner enables/restores that sysctl. Missing accounting is blank, not zero.
+`vcsw`/`ivcsw` count switches during contended acquisitions; per-worker switches
+instead cover the entire workload. Zero contention events do not imply zero
+lock cost. Uncontended acquisitions and lock hold time are not measured.
+
+Caller rusage excludes asynchronous kernel workers. Whole-system CPU ticks
+include workers, interrupt execution and unrelated activity. Tick accounting
+has limited resolution, especially for short large-packet cells. Zero-tick
+windows are blank; zero IRQ ticks do not prove that no IRQ CPU time was spent.
+Guest results also reflect virtualization and steal time. Keep the environment
+metadata with the numbers; pin CPUs or change the governor explicitly for
+separate controlled experiments, not silently in the benchmark.
+
+## Hardware idle and measurement overhead
+
+Profiling is off by default. A profiled epoch resets bounded counters through
+`dma_profile_control`; changing epochs requires no live requests or async jobs.
+Each request arms XDMA PMON with RUN/CLEAR/AUTO before channel start. AUTO stops
+the counter at the final descriptor STOP, independently of IRQ wakeup latency.
+After stop/drain, the driver reads hardware cycle/data counts. Per-engine idle
+is `1 - sum(PMON cycles) / (AXI clock Hz * profiled wall seconds)`.
+
+This is **channel RUN duty**, including descriptor fetch/stalls, not PCIe bus
+utilization or power consumption. An unused direction correctly has 100% idle.
+The default `profile_clock_hz=125000000` matches this design's XDMA XCI AXI clock;
+update the read-only module parameter when using a different design. Lost lock
+events, invalid/overflowed PMON, inconsistent counts or implausible duty fail
+validation instead of becoming convincing-looking zero load.
+
+PMON MMIO and timestamp/tracepoint accounting perturb timing. Every workload
+therefore runs once with profiling off and once on. `summary.md` reports bare
+throughput/latency, profiled idle, and the change in elapsed time. Profiling
+results explain the profiled pass; they are not simultaneous measurements of
+the bare pass. No performance threshold gates CI.
+
+Each cell checks payload and guard bytes, exact transferred bytes and completion
+counts, IRQ delivery, no new timeout/error/drain failure, and zero remaining
+requests/reservations. A failure preserves its raw files and stops the matrix.
+Host-only parser/grid validation runs with:
+
+```sh
+python3 -m unittest discover -s tests -p test_dma_matrix.py -v
+```
+
+PMON semantics: [AMD PG195 performance monitor control](https://docs.amd.com/r/en-US/pg195-pcie-dma/C2H-Channel-Performance-Monitor-Control-0xC0).
+CPU accounting: [Linux /proc documentation](https://docs.kernel.org/filesystems/proc.html).
