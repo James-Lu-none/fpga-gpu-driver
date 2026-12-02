@@ -4,7 +4,36 @@ from pathlib import Path
 SYSFS = Path('/sys/class/fpgagpu_class/fpgagpu0')
 
 
-def parse_profile(text, schedstats_enabled):
+FEATURES = {'stages': 1, 'locks': 2, 'pmon': 4, 'memory': 8, 'all': 15}
+STAGES = ('prepare', 'pin', 'map', 'descriptor', 'engine_acquire', 'engine_hold',
+          'start_irq', 'irq_resume', 'retire', 'release')
+MEMORY = ('request_bytes', 'job_bytes', 'page_vector_bytes', 'sg_entry_bytes',
+          'descriptor_bytes', 'kernel_accounted_bytes', 'pinned_page_ref_bytes',
+          'dma_mapped_bytes', 'async_reserved_bytes', 'pending_requests', 'completed_results')
+
+
+def parse_memory(text):
+    result = {'resources': {}}
+    for line in text.splitlines():
+        fields = dict(token.split('=', 1) for token in line.split())
+        if 'memory' in fields:
+            name = fields.pop('memory')
+            if name in result['resources']:
+                raise ValueError('Duplicate memory resource')
+            result['resources'][name] = {key: int(value) for key, value in fields.items()}
+        else:
+            result.update({key: int(value) for key, value in fields.items()})
+    if result.get('invalid') != 0 or set(result['resources']) != set(MEMORY):
+        raise ValueError('Incomplete/invalid memory accounting')
+    if any(result.get(key, 0) <= 0 for key in ('device_bytes', 'context_bytes', 'profiler_bytes', 'page_size')):
+        raise ValueError('Missing fixed allocation sizes')
+    for sample in result['resources'].values():
+        if sample['current'] != 0 or sample['peak'] < sample['current']:
+            raise ValueError('DMA memory remains allocated or a peak is invalid')
+    return result
+
+
+def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
     result = {'locks': {}, 'metrics': {}, 'engines': {}}
     for line in text.splitlines():
         fields = dict(token.split('=', 1) for token in line.split())
@@ -17,11 +46,30 @@ def parse_profile(text, schedstats_enabled):
             result[destination][name] = {key: int(value) for key, value in fields.items()}
         else:
             result.update({key: int(value) for key, value in fields.items()})
+    features = result.get('features', 7)  # Historical snapshots predate memory instrumentation.
+    if not 0 < features <= 15:
+        raise ValueError('Invalid feature mask')
+    if stages_text is not None:
+        for line in stages_text.splitlines():
+            fields = dict(token.split('=', 1) for token in line.split())
+            name = fields.pop('metric')
+            if name in result['metrics']:
+                raise ValueError('Duplicate stage metric')
+            result['metrics'][name] = {key: int(value) for key, value in fields.items()}
+        expected = {f'{stage}_{direction}' for stage in STAGES for direction in ('h2c', 'c2h')}
+        if not expected <= result['metrics'].keys():
+            raise ValueError('Incomplete stage snapshot')
+    if features & 8:
+        if memory_text is None:
+            raise ValueError('Missing memory snapshot')
+        result['memory'] = parse_memory(memory_text)
+        if result['memory']['features'] != features:
+            raise ValueError('Memory snapshot uses a different feature mask')
     if result.get('enabled') != 0 or result.get('lost') != 0:
         raise ValueError('Profile is active or contention samples were lost')
     if result.get('spin_all_slowpaths') != 1:
         raise ValueError('Incomplete spinlock timing coverage')
-    if len(result['locks']) != 8 or len(result['metrics']) != 6 or len(result['engines']) != 2:
+    if len(result['locks']) != 8 or len(result['metrics']) != (26 if stages_text is not None else 6) or len(result['engines']) != 2:
         raise ValueError('Incomplete kernel profile snapshot')
     for group in ('locks', 'metrics', 'engines'):
         if any(value < 0 for sample in result[group].values() for value in sample.values()):
@@ -34,22 +82,31 @@ def parse_profile(text, schedstats_enabled):
     clock = result['clock_hz']
     if window <= 0 or clock <= 0:
         raise ValueError('Invalid profile clock/window')
-    result['schedstats_enabled'] = bool(schedstats_enabled and result['schedstats_config'])
+    result['schedstats_enabled'] = bool(features & 2 and schedstats_enabled and result['schedstats_config'])
     for lock in result['locks'].values():
         if not result['schedstats_enabled']:
             lock['sleep'] = lock['rq'] = None
     for name, engine in result['engines'].items():
         if engine['invalid'] or (engine['n'] and not engine['cycles']):
             raise ValueError(f'Invalid/unsupported hardware PMON: {name}')
-        ratio = engine['cycles'] / (clock * window)
+        ratio = engine['cycles'] / (clock * window) if features & 4 else None
+        if ratio is None:
+            if any(engine[key] for key in ('cycles', 'beats', 'n', 'invalid')):
+                raise ValueError('PMON counters present while disabled')
+            engine.update(clock_tolerance_clamped=None, run_active_ratio=None, run_idle_ratio=None)
+            continue
         if ratio > 1.01:
             raise ValueError(f'PMON exceeds window; verify AXI clock: {name}')
         engine['clock_tolerance_clamped'] = ratio > 1
         engine['run_active_ratio'] = min(ratio, 1)
         engine['run_idle_ratio'] = max(0, 1 - ratio)
         for prefix in ('ioctl_wait_', 'completion_wait_'):
-            if result['metrics'][prefix + name]['n'] != engine['n']:
+            if features & 1 and result['metrics'][prefix + name]['n'] != engine['n']:
                 raise ValueError(f'Kernel phase/PMON counts differ: {name}')
+    if not features & 1 and any(s['n'] for s in result['metrics'].values()):
+        raise ValueError('Stage counters present while disabled')
+    if not features & 2 and any(s['n'] for s in result['locks'].values()):
+        raise ValueError('Lock counters present while disabled')
     return result
 
 

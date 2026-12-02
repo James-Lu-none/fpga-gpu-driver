@@ -9,7 +9,7 @@ import signal
 import subprocess
 import time
 
-from dma_profile import SYSFS, cpu_delta, cpu_snapshot, parse_profile
+from dma_profile import FEATURES, STAGES, SYSFS, cpu_delta, cpu_snapshot, parse_profile
 
 
 class NativeRun:
@@ -109,11 +109,16 @@ def run_cell(config, directory, executable, timeout=180):
     schedstats = Path('/proc/sys/kernel/sched_schedstats')
     previous = schedstats.read_text().strip() if schedstats.exists() else None
     profiling = False
+    feature_control = SYSFS / 'dma_profile_features'
+    previous_features = feature_control.read_text() if not legacy and feature_control.exists() else None
+    features = FEATURES[config.get('profile_mode', 'all')] if config['profiled'] else 0
     try:
         native.receive('ready', 90)
         if config['profiled']:
-            if previous is not None:
+            if previous is not None and features & 2:
                 schedstats.write_text('1\n')
+            if previous_features is not None:
+                feature_control.write_text(str(features) + '\n')
             control.write_text('1\n')
             profiling = True
         before_dma, before_cpu = dma_stats(), cpu_snapshot()
@@ -123,14 +128,18 @@ def run_cell(config, directory, executable, timeout=180):
         end = time.monotonic_ns()
         after_cpu = cpu_snapshot()
         if profiling:
-            control.write_text('0\n')
+            stop_when_idle(control)
             profiling = False
         after_dma = dma_stats()
         profile = None
         if config['profiled']:
             raw = (SYSFS / 'dma_profile').read_text()
             (directory / 'kernel-profile.txt').write_text(raw)
-            profile = parse_profile(raw, previous is not None and schedstats.read_text().strip() == '1')
+            stages = (SYSFS / 'dma_profile_stages').read_text()
+            memory = (SYSFS / 'dma_memory').read_text()
+            (directory / 'kernel-stages.txt').write_text(stages)
+            (directory / 'kernel-memory.txt').write_text(memory)
+            profile = parse_profile(raw, previous is not None and schedstats.read_text().strip() == '1', stages, memory)
         native.send('V')
         result = native.receive('result', 90)
         if native.process.wait(timeout=15) or result['completed_bytes'] != config['total_bytes']:
@@ -149,11 +158,15 @@ def run_cell(config, directory, executable, timeout=180):
         check_stats(before_dma, after_dma, expected, legacy)
         if profile:
             for name, count in zip(('h2c', 'c2h'), expected):
-                if profile['engines'][name]['n'] != count:
+                if features & 4 and profile['engines'][name]['n'] != count:
                     raise ValueError(f'Measured hardware count differs: {name}')
-                queue_count = count if config['interface'] == 'async' else 0
+                queue_count = count if features & 1 and config['interface'] == 'async' else 0
                 if profile['metrics']['queue_' + name]['n'] != queue_count:
                     raise ValueError(f'Wrong queue measurement count: {name}')
+                if features & 1:
+                    for stage in ('ioctl_wait', 'completion_wait', *STAGES):
+                        if profile['metrics'][stage + '_' + name]['n'] != count:
+                            raise ValueError(f'Wrong stage count: {stage}/{name}')
         result.update(config=config, cpu=cpu_delta(before_cpu, after_cpu), kernel=profile,
                       cpu_window_ns=end - start, stats_before=before_dma, stats_after=after_dma)
         (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
@@ -166,3 +179,5 @@ def run_cell(config, directory, executable, timeout=180):
         finally:
             if previous is not None and config['profiled']:
                 schedstats.write_text(previous + '\n')
+            if previous_features is not None and config['profiled']:
+                feature_control.write_text(previous_features)

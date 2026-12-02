@@ -14,7 +14,7 @@ import time
 
 from dma_matrix_case import run_cell
 from dma_matrix_report import report
-from dma_profile import SYSFS
+from dma_profile import FEATURES, SYSFS
 
 
 def integers(text):
@@ -28,6 +28,7 @@ def build_cells(args):
     cells = []
     legacy = getattr(args, 'legacy_sync', False)
     variants = [('sync', 1)] + ([] if legacy else [('async', depth) for depth in args.depths])
+    modes = [] if legacy or getattr(args, 'bare_only', False) else getattr(args, 'profile_modes', ['all'])
     for size in args.sizes:
         processes = args.processes + (args.extra_processes if size <= args.extra_max_bytes else [])
         for count, mode, (interface, depth), repeat in itertools.product(
@@ -39,13 +40,13 @@ def build_cells(args):
                 raise ValueError(f'Fixed byte budget cannot give equal work: P={count}, bytes={size}, mode={mode}')
             if total > 16 * 1024 ** 3 or total // size > 16 * 1024 ** 2:
                 raise ValueError('Matrix cell exceeds native byte/sample bounds')
-            for profiled in ([False] if legacy or getattr(args, 'bare_only', False) else [False, True]):
+            for profile_mode in ['bare', *modes]:
                 cells.append(dict(processes=count, bytes=size, mode=mode, interface=interface,
-                                  depth=depth, repeat=repeat, profiled=profiled, total_bytes=total,
+                                  depth=depth, repeat=repeat, profiled=profile_mode != 'bare', profile_mode=profile_mode, total_bytes=total,
                                   operations_per_process=total // unit, legacy_sync=legacy))
     # Randomize matched pairs while keeping both passes of a workload together.
     paired = not (legacy or getattr(args, 'bare_only', False))
-    stride = 2 if paired else 1
+    stride = 1 + len(modes) if paired else 1
     pairs = [cells[i:i + stride] for i in range(0, len(cells), stride)]
     rng = random.Random(args.seed)
     rng.shuffle(pairs)
@@ -65,6 +66,7 @@ def main():
     work = parser.add_mutually_exclusive_group()
     work.add_argument('--total-bytes', type=int, default=32 * 1024 * 1024)
     work.add_argument('--operations-per-process', type=int)
+    parser.add_argument('--profile-modes', nargs='+', choices=list(FEATURES), default=['all'])
     parser.add_argument('--bare-only', action='store_true')
     parser.add_argument('--legacy-sync', action='store_true', help='Historical sync-only KMD without profiling/async stats')
     parser.add_argument('--repeats', type=int, default=1)
@@ -76,7 +78,7 @@ def main():
     if (max(args.processes + args.extra_processes) > 64 or max(args.depths) > 64 or
             set(args.processes) & set(args.extra_processes) or args.repeats < 1 or
             args.repeats > 10 or args.case_timeout <= 0 or args.total_bytes < 1 or
-            args.total_bytes > 16 * 1024 * 1024 * 1024 or len(args.modes) != len(set(args.modes)) or
+            args.total_bytes > 16 * 1024 * 1024 * 1024 or len(args.modes) != len(set(args.modes)) or len(args.profile_modes) != len(set(args.profile_modes)) or
             args.operations_per_process is not None and args.operations_per_process < 1 or
             any(size < 64 or size % 64 or size > 8 * 1024 * 1024 for size in args.sizes) or
             any(args.total_bytes // size > 16 * 1024 * 1024 for size in args.sizes)):
@@ -121,7 +123,7 @@ def main():
     results = []
     with (args.output / 'results.jsonl').open('w') as stream:
         for index, cell in enumerate(cells):
-            label = f'{index:04d}-p{cell["processes"]}-b{cell["bytes"]}-{cell["mode"]}-{cell["interface"]}-d{cell["depth"]}-prof{int(cell["profiled"])}'
+            label = f'{index:04d}-p{cell["processes"]}-b{cell["bytes"]}-{cell["mode"]}-{cell["interface"]}-d{cell["depth"]}-{cell["profile_mode"]}'
             start = time.monotonic()
             result = run_cell(cell, args.output / label, executable, args.case_timeout)
             results.append(result)
