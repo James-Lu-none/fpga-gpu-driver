@@ -25,8 +25,10 @@ struct fpgagpu_dma_param {
 };
 
 /* Per-open limits include accepted requests until WAIT reaps their results. */
-#define FPGAGPU_DMA_ASYNC_MAX_REQUESTS 16
+#define FPGAGPU_DMA_ASYNC_MAX_REQUESTS 64
 #define FPGAGPU_DMA_ASYNC_MAX_BYTES (32ULL * 1024 * 1024)
+#define FPGAGPU_DMA_DEVICE_MAX_REQUESTS 4096
+#define FPGAGPU_DMA_DEVICE_MAX_BYTES (128ULL * 1024 * 1024)
 
 /*
  * Caller-chosen ID, unique on this open file until WAIT consumes its result.

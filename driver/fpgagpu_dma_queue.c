@@ -1,9 +1,6 @@
 #include "../include/kmd/fpgagpu_core.h"
 #include <linux/refcount.h>
 
-#define DEVICE_MAX_JOBS 64
-#define DEVICE_MAX_BYTES (128ULL * 1024 * 1024)
-
 /* Context/result ownership and pending/worker ownership are separate references. */
 struct fpgagpu_dma_job {
 	struct list_head pending_node;
@@ -181,9 +178,9 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
 		goto out_unlock;
 	ret = -EAGAIN;
 	if (ctx->dma_request_count >= FPGAGPU_DMA_ASYNC_MAX_REQUESTS ||
-	    dev->async_jobs >= DEVICE_MAX_JOBS ||
+	    dev->async_jobs >= FPGAGPU_DMA_DEVICE_MAX_REQUESTS ||
 	    job->charged_bytes > FPGAGPU_DMA_ASYNC_MAX_BYTES - ctx->dma_reserved_bytes ||
-	    job->charged_bytes > DEVICE_MAX_BYTES - dev->async_reserved_bytes)
+	    job->charged_bytes > FPGAGPU_DMA_DEVICE_MAX_BYTES - dev->async_reserved_bytes)
 		goto out_unlock;
 	ctx->dma_request_count++;
 	ctx->dma_reserved_bytes += job->charged_bytes;
