@@ -41,6 +41,19 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(p['engines']['c2h']['run_idle_ratio'], 1)
         self.assertIsNone(parse_profile(profile_text(), False)['locks']['metadata']['sleep'])
 
+    def test_fixed_operations_and_historical_coverage(self):
+        args = argparse.Namespace(processes=[1, 4], extra_processes=[], extra_max_bytes=4096,
+            sizes=[4096, 1048576], depths=[1, 64], modes=['h2c'], repeats=3,
+            total_bytes=1, operations_per_process=64, seed=0, bare_only=True, legacy_sync=False)
+        cells = build_cells(args)
+        self.assertEqual(len(cells), 36)
+        self.assertTrue(all(c['total_bytes'] == c['processes'] * c['bytes'] * 64 for c in cells))
+        self.assertFalse(any(c['profiled'] for c in cells))
+        args.legacy_sync = True
+        cells = build_cells(args)
+        self.assertEqual(len(cells), 12)
+        self.assertTrue(all(c['interface'] == 'sync' for c in cells))
+
     def test_lost_or_invalid_instrumentation_is_rejected(self):
         for text in (profile_text(lost=1), profile_text(invalid=1),
                      profile_text().replace('spin_all_slowpaths=1', 'spin_all_slowpaths=0')):
