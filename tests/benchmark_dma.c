@@ -20,7 +20,7 @@
 enum counter { IRQS, DONE, TIMEOUTS, ERRORS, DRAINS, FAULTED, COUNTERS };
 struct stats {
     uint64_t channel[2][COUNTERS];
-    uint64_t live;
+    uint64_t live, async_jobs, async_bytes;
 };
 
 struct gate {
@@ -32,7 +32,8 @@ struct gate {
 struct job {
     struct gate *gate;
     int fd, error;
-    unsigned direction, iterations;
+    unsigned direction, iterations, depth;
+    bool asynchronous;
     uint64_t address, start, end;
     size_t bytes;
     uint8_t *buffer, *verify;
@@ -77,14 +78,18 @@ static int read_stats(struct stats *s)
                 goto malformed;
         }
     }
-    char *end;
-    const char *value = strstr(text, "live_requests=");
-    if (!value) goto malformed;
-    value += strlen("live_requests=");
-    errno = 0;
-    s->live = strtoull(value, &end, 10);
-    if (errno || end == value || (*end && *end != ' ' && *end != '\n'))
-        goto malformed;
+    const char *keys[] = {"live_requests=", "async_jobs=", "async_bytes="};
+    uint64_t *values[] = {&s->live, &s->async_jobs, &s->async_bytes};
+    for (unsigned i = 0; i < 3; ++i) {
+        char *end;
+        const char *value = strstr(text, keys[i]);
+        if (!value) goto malformed;
+        value += strlen(keys[i]);
+        errno = 0;
+        *values[i] = strtoull(value, &end, 10);
+        if (errno || end == value || (*end && *end != ' ' && *end != '\n'))
+            goto malformed;
+    }
     return 0;
 malformed:
     fprintf(stderr, "FAIL: missing or invalid DMA stats: %s", text);
@@ -98,6 +103,44 @@ static int dma(struct job *job, unsigned direction, void *buffer)
         .ddr3_addr = job->address, .host_vaddr = (uintptr_t)buffer,
     };
     return ioctl(job->fd, FPGAGPU_IOC_DMA_TRANSFER, &p) < 0 ? -errno : 0;
+}
+
+static int submit_dma(struct job *job, uint64_t id, void *buffer)
+{
+    struct fpgagpu_dma_submit input = {
+        .transfer = {.direction = job->direction, .size = (uint32_t)job->bytes,
+                     .ddr3_addr = job->address, .host_vaddr = (uintptr_t)buffer},
+        .request_id = id,
+    };
+    return ioctl(job->fd, FPGAGPU_IOC_DMA_SUBMIT, &input) < 0 ? -errno : 0;
+}
+
+static int reap_dma(struct job *job, uint64_t id)
+{
+    struct fpgagpu_dma_wait result = {.request_id = id, .timeout_ms = 30000};
+    return ioctl(job->fd, FPGAGPU_IOC_DMA_WAIT, &result) < 0 ? -errno : result.status;
+}
+
+static void async_loop(struct job *job)
+{
+    uint64_t submitted[FPGAGPU_DMA_ASYNC_MAX_REQUESTS];
+    unsigned next = 0, finished = 0;
+
+    while (finished < job->iterations) {
+        while (next < job->iterations && next - finished < job->depth) {
+            unsigned slot = next % job->depth;
+            submitted[slot] = now_ns(CLOCK_MONOTONIC);
+            job->error = submit_dma(job, next + 1, job->buffer + slot * job->bytes);
+            if (job->error) return;
+            ++next;
+        }
+        unsigned slot = finished % job->depth;
+        job->error = reap_dma(job, finished + 1);
+        if (job->error) return;
+        /* Observed submit-to-reap latency includes queueing and result collection. */
+        job->latency[finished] = now_ns(CLOCK_MONOTONIC) - submitted[slot];
+        ++finished;
+    }
 }
 
 static uint8_t pattern(unsigned worker, size_t offset)
@@ -139,11 +182,15 @@ static void *worker(void *opaque)
 
     /* Time the complete synchronous ioctl, including pin/map, locks and drain. */
     job->start = now_ns(CLOCK_MONOTONIC);
-    for (unsigned i = 0; i < job->iterations; ++i) {
-        uint64_t start = now_ns(CLOCK_MONOTONIC);
-        job->error = dma(job, job->direction, job->buffer);
-        job->latency[i] = now_ns(CLOCK_MONOTONIC) - start;
-        if (job->error) break;
+    if (job->asynchronous) {
+        async_loop(job);
+    } else {
+        for (unsigned i = 0; i < job->iterations; ++i) {
+            uint64_t start = now_ns(CLOCK_MONOTONIC);
+            job->error = dma(job, job->direction, job->buffer);
+            job->latency[i] = now_ns(CLOCK_MONOTONIC) - start;
+            if (job->error) break;
+        }
     }
     job->end = now_ns(CLOCK_MONOTONIC);
     return NULL;
@@ -158,7 +205,8 @@ static int compare_ns(const void *a, const void *b)
 static int check_stats(const struct stats *before, const struct stats *after,
                        const uint64_t expected[2])
 {
-    if (before->live || after->live) {
+    if (before->live || after->live || before->async_jobs || after->async_jobs ||
+        before->async_bytes || after->async_bytes) {
         fprintf(stderr, "FAIL: DMA requests remain allocated before/after case\n");
         return -1;
     }
@@ -181,7 +229,8 @@ static int check_stats(const struct stats *before, const struct stats *after,
 }
 
 static int run_case(FILE *csv, const struct scenario *scenario, size_t bytes,
-                    unsigned iterations, unsigned warmup, size_t page)
+                    unsigned iterations, unsigned warmup, size_t page,
+                    bool asynchronous, unsigned depth)
 {
     struct gate gate = {
         .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER,
@@ -200,26 +249,38 @@ static int run_case(FILE *csv, const struct scenario *scenario, size_t bytes,
         job->direction = scenario->direction[i];
         job->bytes = bytes;
         job->iterations = iterations;
+        job->asynchronous = asynchronous;
+        job->depth = asynchronous ? depth : 1;
+        if (job->depth > iterations) job->depth = iterations;
+        if (job->depth > FPGAGPU_DMA_ASYNC_MAX_BYTES / bytes)
+            job->depth = FPGAGPU_DMA_ASYNC_MAX_BYTES / bytes;
         job->latency = samples + i * iterations;
         /* Distinct opens create distinct contexts; VRAM ranges never overlap. */
         job->address = 0x28000000ULL + i * 0x02000000ULL;
         job->fd = open(DEVICE, O_RDWR);
         if (job->fd < 0) { perror(DEVICE); goto out; }
-        if (posix_memalign((void **)&job->buffer, page, bytes) ||
+        if (posix_memalign((void **)&job->buffer, page, bytes * job->depth) ||
             posix_memalign((void **)&job->verify, page, bytes)) {
             fprintf(stderr, "FAIL: host buffer allocation\n");
             goto out;
         }
         /* Pre-touch RAM; preload C2H data before the timed portion. */
-        for (size_t j = 0; j < bytes; ++j) job->buffer[j] = pattern(i, j);
+        for (unsigned slot = 0; slot < job->depth; ++slot)
+            for (size_t j = 0; j < bytes; ++j)
+                job->buffer[slot * bytes + j] = pattern(i, j);
         memset(job->verify, 0, bytes);
         if (job->direction == FPGAGPU_DMA_FROM_DEVICE) {
             job->error = dma(job, FPGAGPU_DMA_TO_DEVICE, job->buffer);
             if (job->error) goto out;
-            memset(job->buffer, 0, bytes);
+            memset(job->buffer, 0, bytes * job->depth);
         }
         for (unsigned j = 0; j < warmup; ++j) {
-            job->error = dma(job, job->direction, job->buffer);
+            if (asynchronous) {
+                job->error = submit_dma(job, 1, job->buffer);
+                if (!job->error) job->error = reap_dma(job, 1);
+            } else {
+                job->error = dma(job, job->direction, job->buffer);
+            }
             if (job->error) goto out;
         }
         expected[job->direction] += iterations;
@@ -244,7 +305,8 @@ static int run_case(FILE *csv, const struct scenario *scenario, size_t bytes,
         if (job->error) goto out;
         if (job->start < start) start = job->start;
         if (job->end > end) end = job->end;
-        if (verify(job->buffer, bytes, i)) goto out;
+        for (unsigned slot = 0; slot < job->depth; ++slot)
+            if (verify(job->buffer + slot * bytes, bytes, i)) goto out;
         if (job->direction == FPGAGPU_DMA_TO_DEVICE) {
             job->error = dma(job, FPGAGPU_DMA_FROM_DEVICE, job->verify);
             if (job->error || verify(job->verify, bytes, i)) goto out;
@@ -256,14 +318,16 @@ static int run_case(FILE *csv, const struct scenario *scenario, size_t bytes,
     double bandwidth = ((double)bytes * count / (1024.0 * 1024.0)) / (wall_ms / 1000);
     double p50 = samples[(count * 50 + 99) / 100 - 1] / 1e3;
     double p95 = samples[(count * 95 + 99) / 100 - 1] / 1e3;
-    if (fprintf(csv, "%s,%zu,%u,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,"
+    if (fprintf(csv, "%s,%u,%s,%zu,%u,%u,%u,%.6f,%.6f,%.6f,%.6f,%.6f,"
                 "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                asynchronous ? "async" : "sync", jobs[0].depth,
                 scenario->name, bytes, scenario->workers, iterations, count,
                 wall_ms, cpu_ns / 1e6, bandwidth, p50, p95,
                 after.channel[0][IRQS] - before.channel[0][IRQS],
                 after.channel[1][IRQS] - before.channel[1][IRQS],
                 expected[0], expected[1], after.live) < 0 || fflush(csv)) goto out;
-    fprintf(stderr, "PASS: %-14s bytes=%zu aggregate=%.2f MiB/s p50=%.2f us p95=%.2f us\n",
+    fprintf(stderr, "PASS: %s depth=%u %-14s bytes=%zu aggregate=%.2f MiB/s p50=%.2f us p95=%.2f us\n",
+            asynchronous ? "async" : "sync", jobs[0].depth,
             scenario->name, bytes, bandwidth, p50, p95);
     ret = 0;
 out:
@@ -303,30 +367,41 @@ int main(int argc, char **argv)
         {"duplex", 2, {0, 1}},
     };
     const size_t sizes[] = {4096, 65536, 1048576, 8388608};
-    unsigned iterations = 32, warmup = 4;
+    unsigned iterations = 32, warmup = 4, depth = 4;
+    bool asynchronous = false, depth_given = false;
     const char *output = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--help")) {
-            printf("Usage: %s [--iterations N] [--warmup N] [--csv PATH]\n", argv[0]);
+            printf("Usage: %s [--async [--depth 1..16]] [--iterations N] [--warmup N] [--csv PATH]\n", argv[0]);
             return 0;
         }
+        if (!strcmp(argv[i], "--async")) { asynchronous = true; continue; }
         if (i + 1 >= argc) return 2;
         if (!strcmp(argv[i], "--iterations")) iterations = parse_count(argv[++i]);
         else if (!strcmp(argv[i], "--warmup")) warmup = parse_count(argv[++i]);
         else if (!strcmp(argv[i], "--csv")) output = argv[++i];
+        else if (!strcmp(argv[i], "--depth")) {
+            depth = parse_count(argv[++i]);
+            depth_given = true;
+        }
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 2; }
+    }
+    if (depth > FPGAGPU_DMA_ASYNC_MAX_REQUESTS || (depth_given && !asynchronous)) {
+        fprintf(stderr, "--depth requires --async and a value between 1 and 16\n");
+        return 2;
     }
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) { fprintf(stderr, "Invalid host page size\n"); return 1; }
     FILE *csv = output ? fopen(output, "w") : stdout;
     if (!csv) { perror(output); return 1; }
-    fprintf(csv, "case,bytes,workers,iterations,operations,wall_ms,process_cpu_ms,"
+    fprintf(csv, "mode,queue_depth,case,bytes,workers,iterations,operations,wall_ms,process_cpu_ms,"
             "mib_per_s,latency_p50_us,latency_p95_us,h2c_irqs,c2h_irqs,"
             "h2c_done,c2h_done,live_requests\n");
     int failed = 0;
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && !failed; ++i)
         for (unsigned j = 0; j < sizeof(scenarios) / sizeof(scenarios[0]); ++j)
-            if (run_case(csv, &scenarios[j], sizes[i], iterations, warmup, (size_t)page)) {
+            if (run_case(csv, &scenarios[j], sizes[i], iterations, warmup, (size_t)page,
+                         asynchronous, depth)) {
                 fprintf(stderr, "FAIL: case=%s bytes=%zu\n", scenarios[j].name, sizes[i]);
                 failed = 1;
                 break;

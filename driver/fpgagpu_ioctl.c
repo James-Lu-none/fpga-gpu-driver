@@ -10,6 +10,8 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
     if (_IOC_NR(cmd) > FPGAGPU_IOC_MAXNR) return -ENOTTY;
 
     switch (cmd) {
+        case FPGAGPU_IOC_DMA_SUBMIT:
+            return fpgagpu_dma_submit(ctx, (void __user *)arg);
         case fpgagpu_IOC_DMA_TRANSFER: {
             struct fpgagpu_dma_param dma_param;
 
@@ -190,6 +192,10 @@ long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     struct fpgagpu_context *ctx = file->private_data;
     struct fpgagpu_dev *dev = ctx->dev;
     long ret;
+
+    /* Completed async results remain reapable after unbind; WAIT uses no MMIO. */
+    if (cmd == FPGAGPU_IOC_DMA_WAIT)
+        return fpgagpu_dma_wait(ctx, (void __user *)arg);
 
     /*
      * Keep the device's BARs valid for the ENTIRE ioctl, including DMA prepare,

@@ -1,0 +1,279 @@
+#include "../include/kmd/fpgagpu_core.h"
+#include <linux/refcount.h>
+
+#define DEVICE_MAX_JOBS 64
+#define DEVICE_MAX_BYTES (128ULL * 1024 * 1024)
+
+/* Context/result ownership and pending/worker ownership are separate references. */
+struct fpgagpu_dma_job {
+	struct list_head pending_node;
+	struct list_head context_node;
+	struct fpgagpu_context *ctx;
+	struct fpgagpu_dma_request *request;
+	struct completion done;
+	refcount_t refs;
+	u64 id;
+	u64 charged_bytes;
+	int status;
+	bool cancelled;
+	bool reaping;
+};
+
+static void job_put(struct fpgagpu_dma_job *job)
+{
+	if (refcount_dec_and_test(&job->refs))
+		kfree(job);
+}
+
+/* Caller holds dma_queue_lock; completion metadata remains charged until reaped. */
+static void job_uncharge(struct fpgagpu_dma_job *job)
+{
+	struct fpgagpu_context *ctx = job->ctx;
+
+	ctx->dma_request_count--;
+	ctx->dma_reserved_bytes -= job->charged_bytes;
+	ctx->dev->async_jobs--;
+	ctx->dev->async_reserved_bytes -= job->charged_bytes;
+}
+
+static void job_retire(struct fpgagpu_dma_job *job)
+{
+	list_del_init(&job->context_node);
+	job_uncharge(job);
+}
+
+static struct fpgagpu_dma_job *find_job(struct fpgagpu_context *ctx, u64 id)
+{
+	struct fpgagpu_dma_job *job;
+
+	list_for_each_entry(job, &ctx->dma_requests, context_node)
+		if (job->id == id)
+			return job;
+	return NULL;
+}
+
+static void channel_work(struct work_struct *work)
+{
+	struct fpgagpu_dma_engine *engine =
+		container_of(work, struct fpgagpu_dma_engine, work);
+	struct fpgagpu_dev *dev = engine->dev;
+	struct fpgagpu_dma_job *job;
+
+	for (;;) {
+		spin_lock(&engine->pending_lock);
+		if (list_empty(&engine->pending_list)) {
+			spin_unlock(&engine->pending_lock);
+			return;
+		}
+		job = list_first_entry(&engine->pending_list,
+				       struct fpgagpu_dma_job, pending_node);
+		list_del_init(&job->pending_node);
+		spin_unlock(&engine->pending_lock);
+
+		/* No user virtual-address access here: SUBMIT already pinned/mapped it. */
+		down_read(&dev->io_sem);
+		if (dev->disconnected)
+			job->status = -ENODEV;
+		else if (READ_ONCE(job->cancelled))
+			job->status = -ECANCELED;
+		else
+			job->status = fpgagpu_dma_execute(dev, job->request);
+		fpgagpu_dma_release(job->request);
+		job->request = NULL;
+		up_read(&dev->io_sem);
+
+		/* Publish only after stop/drain and resource cleanup; wakes all WAITers. */
+		complete_all(&job->done);
+		job_put(job);
+	}
+}
+
+int fpgagpu_dma_queue_init(struct fpgagpu_dev *dev)
+{
+	unsigned int i;
+
+	mutex_init(&dev->dma_queue_lock);
+	dev->dma_wq = alloc_workqueue("fpgagpu-%s", WQ_UNBOUND | WQ_MEM_RECLAIM,
+				    2, pci_name(dev->pci_dev));
+	if (!dev->dma_wq)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(dev->dma); ++i) {
+		dev->dma[i].dev = dev;
+		spin_lock_init(&dev->dma[i].pending_lock);
+		INIT_LIST_HEAD(&dev->dma[i].pending_list);
+		INIT_WORK(&dev->dma[i].work, channel_work);
+	}
+	return 0;
+}
+
+/* Device is disconnected and io_sem WRITE is NOT held while workers finish. */
+void fpgagpu_dma_queue_shutdown(struct fpgagpu_dev *dev)
+{
+	if (dev->dma_wq) {
+		destroy_workqueue(dev->dma_wq);
+		dev->dma_wq = NULL;
+	}
+}
+
+void fpgagpu_dma_context_init(struct fpgagpu_context *ctx)
+{
+	INIT_LIST_HEAD(&ctx->dma_requests);
+}
+
+void fpgagpu_dma_context_close(struct fpgagpu_context *ctx)
+{
+	struct fpgagpu_dev *dev = ctx->dev;
+	struct fpgagpu_dma_job *job;
+
+	mutex_lock(&dev->dma_queue_lock);
+	ctx->dma_closing = true;
+	list_for_each_entry(job, &ctx->dma_requests, context_node)
+		WRITE_ONCE(job->cancelled, true);
+	mutex_unlock(&dev->dma_queue_lock);
+	/* Final file release has no concurrent ioctl on this context. */
+	while (!list_empty(&ctx->dma_requests)) {
+		job = list_first_entry(&ctx->dma_requests,
+				       struct fpgagpu_dma_job, context_node);
+		wait_for_completion(&job->done);
+		mutex_lock(&dev->dma_queue_lock);
+		job_retire(job);
+		mutex_unlock(&dev->dma_queue_lock);
+		job_put(job);
+	}
+}
+
+/* io_sem read side is held by the caller, through preparation and publication. */
+int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
+{
+	struct fpgagpu_dev *dev = ctx->dev;
+	struct fpgagpu_dma_submit input;
+	struct fpgagpu_dma_engine *engine;
+	struct fpgagpu_dma_job *job;
+	int ret;
+
+	if (copy_from_user(&input, arg, sizeof(input)))
+		return -EFAULT;
+	if (!input.request_id || input.flags || input.reserved ||
+	    input.transfer.direction > FPGAGPU_DMA_FROM_DEVICE ||
+	    !input.transfer.size || input.transfer.size > FPGAGPU_DMA_ASYNC_MAX_BYTES)
+		return -EINVAL;
+	engine = &dev->dma[input.transfer.direction];
+	if (READ_ONCE(engine->faulted))
+		return -EIO;
+	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	if (!job)
+		return -ENOMEM;
+	job->ctx = ctx;
+	job->id = input.request_id;
+	/* Charge whole pinned pages, including partial-page overhead. */
+	job->charged_bytes = PAGE_ALIGN((u64)offset_in_page(input.transfer.host_vaddr) +
+				       input.transfer.size);
+	refcount_set(&job->refs, 1);
+	init_completion(&job->done);
+	INIT_LIST_HEAD(&job->pending_node);
+	INIT_LIST_HEAD(&job->context_node);
+	if (mutex_lock_interruptible(&dev->dma_queue_lock)) {
+		ret = -ERESTARTSYS;
+		goto out_free;
+	}
+	ret = -EEXIST;
+	if (find_job(ctx, job->id))
+		goto out_unlock;
+	ret = -EAGAIN;
+	if (ctx->dma_request_count >= FPGAGPU_DMA_ASYNC_MAX_REQUESTS ||
+	    dev->async_jobs >= DEVICE_MAX_JOBS ||
+	    job->charged_bytes > FPGAGPU_DMA_ASYNC_MAX_BYTES - ctx->dma_reserved_bytes ||
+	    job->charged_bytes > DEVICE_MAX_BYTES - dev->async_reserved_bytes)
+		goto out_unlock;
+	ctx->dma_request_count++;
+	ctx->dma_reserved_bytes += job->charged_bytes;
+	dev->async_jobs++;
+	dev->async_reserved_bytes += job->charged_bytes;
+	mutex_unlock(&dev->dma_queue_lock);
+
+	/* Long-term pin rules exclude memory unsuitable for potentially queued DMA. */
+	ret = fpgagpu_dma_prepare(dev, &input.transfer, true, &job->request);
+	if (ret)
+		goto out_uncharge;
+	mutex_lock(&dev->dma_queue_lock);
+	/* A same-ID caller may have published while we prepared without the lock. */
+	if (find_job(ctx, job->id)) {
+		mutex_unlock(&dev->dma_queue_lock);
+		ret = -EEXIST;
+		fpgagpu_dma_release(job->request);
+		goto out_uncharge;
+	}
+	list_add_tail(&job->context_node, &ctx->dma_requests);
+	refcount_inc(&job->refs); /* pending list/worker owns its own reference */
+	spin_lock(&engine->pending_lock);
+	list_add_tail(&job->pending_node, &engine->pending_list);
+	queue_work(dev->dma_wq, &engine->work);
+	spin_unlock(&engine->pending_lock);
+	mutex_unlock(&dev->dma_queue_lock);
+	return 0;
+
+out_uncharge:
+	mutex_lock(&dev->dma_queue_lock);
+	job_uncharge(job);
+out_unlock:
+	mutex_unlock(&dev->dma_queue_lock);
+out_free:
+	job_put(job);
+	return ret;
+}
+
+/* No BAR access: WAIT must not hold io_sem while a removal drains workers. */
+int fpgagpu_dma_wait(struct fpgagpu_context *ctx, void __user *arg)
+{
+	struct fpgagpu_dev *dev = ctx->dev;
+	struct fpgagpu_dma_wait result;
+	struct fpgagpu_dma_job *job;
+	long waited;
+	int ret = 0;
+
+	if (copy_from_user(&result, arg, sizeof(result)))
+		return -EFAULT;
+	if (!result.request_id || result.timeout_ms > 30000)
+		return -EINVAL;
+	if (mutex_lock_interruptible(&dev->dma_queue_lock))
+		return -ERESTARTSYS;
+	job = find_job(ctx, result.request_id);
+	if (job)
+		refcount_inc(&job->refs);
+	mutex_unlock(&dev->dma_queue_lock);
+	if (!job)
+		return -ENOENT;
+
+	waited = wait_for_completion_interruptible_timeout(&job->done,
+					msecs_to_jiffies(result.timeout_ms));
+	if (waited <= 0) {
+		ret = waited < 0 ? waited : (result.timeout_ms ? -ETIMEDOUT : -EAGAIN);
+		goto out_put;
+	}
+	mutex_lock(&dev->dma_queue_lock);
+	if (list_empty(&job->context_node))
+		ret = -ENOENT;
+	else if (job->reaping)
+		ret = -EBUSY;
+	else
+		job->reaping = true;
+	mutex_unlock(&dev->dma_queue_lock);
+	if (ret)
+		goto out_put;
+
+	/* Reserve one reaper, but never hold the shared metadata lock during usercopy. */
+	result.status = job->status;
+	if (copy_to_user(arg, &result, sizeof(result)))
+		ret = -EFAULT;
+	mutex_lock(&dev->dma_queue_lock);
+	if (ret)
+		job->reaping = false; /* Keep the result available for a valid retry. */
+	else
+		job_retire(job);
+	mutex_unlock(&dev->dma_queue_lock);
+	if (!ret)
+		job_put(job); /* context/result ownership */
+out_put:
+	job_put(job); /* this WAIT's temporary ownership */
+	return ret;
+}

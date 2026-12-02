@@ -14,6 +14,8 @@ checks, then runs the benchmark and unloads the module.
 - `test_dma_irq`: hardware IRQ completion, intentionally suppressed completion
   wakeups, timeout/signal recovery, shared-fd DMA and firmware events, and request
   release counters. Suppression tests notification loss, not a wedged DMA engine.
+- `test_dma_async`: batches, result IDs, per-context limits, synchronous/async
+  coexistence, WAIT timeout/signal retry, hardware timeout recovery and close.
 - `test_dma`: serial payload/range checks and multi-process DMA regressions.
 - `test_dma_concurrent`: standalone H2C/H2C, C2H/C2H and mixed-direction tests
   using independent processes, with payload and guard-byte verification.
@@ -21,13 +23,61 @@ checks, then runs the benchmark and unloads the module.
   successful DMA readback. Run after the other functional tests.
 - `test_opencl_*`: UMD/OpenCL workloads checked against expected results.
 
+## Async DMA interface
+
+The existing `DMA_TRANSFER` ioctl remains synchronous. `DMA_SUBMIT` prepares and
+pins a request in the submitting process, adds it to its channel's `pending_list`,
+and returns without waiting for DMA completion. Each channel has one work item
+that drains this list and calls the same IRQ/stop/drain core as synchronous DMA.
+
+```c
+struct fpgagpu_dma_submit submit = {
+    .transfer = { .direction = FPGAGPU_DMA_TO_DEVICE, .size = bytes,
+                  .ddr3_addr = address, .host_vaddr = (uintptr_t)buffer },
+    .request_id = 123,
+};
+/* Check ioctl return values in real callers. */
+ioctl(fd, FPGAGPU_IOC_DMA_SUBMIT, &submit);
+struct fpgagpu_dma_wait wait = { .request_id = 123, .timeout_ms = 30000 };
+ioctl(fd, FPGAGPU_IOC_DMA_WAIT, &wait);
+/* Successful WAIT returns the transfer's 0/-errno in wait.status. */
+```
+
+- IDs are nonzero, caller-chosen and unique within one open file until reaped.
+  Different opens may use the same ID; dup/fork handles share one context.
+  The driver does not isolate VRAM address ownership between contexts.
+- Each context allows 16 accepted requests and 32 MiB of charged page spans;
+  the device allows 64 requests and 128 MiB. Admission is reserved before pinning.
+  A full budget returns `EAGAIN`; duplicate IDs return `EEXIST`.
+- Completed results keep their quota reservation until WAIT consumes them,
+  although DMA mappings and page pins are already released before completion.
+  This bounds unreaped metadata as well as queued resources.
+- `WAIT` timeout 0 checks once (`EAGAIN` if unfinished); 1..30000 ms sleeps.
+  A timeout or signal does not cancel or consume the request. Retry the same ID.
+  Copy-out failure preserves the result; concurrent reapers can see `EBUSY` or
+  `ENOENT`. Only one successful WAIT consumes a result.
+- Keep each submitted host buffer alive and untouched until successful WAIT.
+  H2C and C2H may run concurrently. Async jobs are FIFO within each channel;
+  synchronous callers may interleave through the shared engine mutex. There is
+  no automatic cross-channel dependency handling.
+- Final close cancels jobs still queued and waits for running work to retire.
+  Unbind stops admission, drains workers, then removes IRQ/BAR resources.
+  Accepted results remain reapable through an old fd after unbind; unfinished
+  queued work reports `-ENODEV`. Other old-fd device ioctls return `ENODEV`.
+- A transfer's hardware timeout starts when it runs, not when it enters the
+  queue. `WAIT` timeout is a separate caller deadline. Drain failure retains
+  unsafe-to-free mappings in quarantine and faults the physical channel.
+
 ## DMA benchmark
 
 After firmware and the module are loaded, on an otherwise idle board:
 
 ```sh
 make -C tests benchmark_dma
-sudo tests/benchmark_dma --iterations 32 --warmup 4 --csv /tmp/dma-benchmark.csv
+sudo tests/benchmark_dma --iterations 32 --warmup 4 --csv /tmp/dma-benchmark-sync.csv
+sudo tests/benchmark_dma --async --depth 1 --csv /tmp/dma-benchmark-async-depth1.csv
+sudo tests/benchmark_dma --async --depth 4 --csv /tmp/dma-benchmark-async-depth4.csv
+python3 tests/compare_dma_benchmark.py /tmp
 ```
 
 The benchmark runs 20 cases: 4 KiB, 64 KiB, 1 MiB and 8 MiB transfers, each with
@@ -36,6 +86,10 @@ Each worker uses an independent `open()` context and host buffers. The two VRAM
 ranges start at `0x28000000` and `0x2a000000`, each using up to 8 MiB. These
 ranges are overwritten. Workers start through a shared gate; this creates
 concurrent callers but does not guarantee hardware overlap or demonstrate fairness.
+CI runs all three modes, giving 60 cases under the same driver/kernel/bitstream.
+Depth 1 measures the async interface's overhead; depth 4 permits preparation and
+execution to overlap. Each in-flight slot has its own host buffer. Actual depth
+is capped by the iteration count and the context's 32 MiB reservation limit.
 
 RAM is pre-touched and each worker warms up before measurement. C2H data is
 preloaded. Payload verification and H2C readback run after measurement. Any DMA,
@@ -47,25 +101,35 @@ CSV columns:
 
 | Columns | Meaning |
 | --- | --- |
+| `mode`, `queue_depth` | Sync or async interface, and actual per-worker in-flight limit |
 | `case`, `bytes`, `workers`, `iterations`, `operations` | Workload and sample count; iterations are per worker |
 | `wall_ms` | Earliest worker start through latest worker end |
 | `process_cpu_ms` | Process CPU time around gate release and joins, including both worker threads |
 | `mib_per_s` | Aggregate transferred bytes / wall time, in MiB/s |
-| `latency_p50_us`, `latency_p95_us` | Nearest-rank percentiles, pooling all workers' ioctl samples |
+| `latency_p50_us`, `latency_p95_us` | Nearest-rank percentiles pooling all workers; sync ioctl or async submit-to-reap samples |
 | `h2c_irqs`, `c2h_irqs` | IRQ counter changes during measurement |
 | `h2c_done`, `c2h_done` | Successfully completed transfers during measurement |
 | `live_requests` | Must be zero after workers finish |
 
-Latency measures the complete synchronous ioctl: page pinning, SG/DMA mapping,
+Sync latency measures the complete synchronous ioctl: page pinning, SG/DMA mapping,
 descriptor allocation, channel contention, IRQ waiting, stop/drain and cleanup.
-It is not raw PCIe latency. CPU time is process accounting, not whole-machine CPU
-usage or a complete measure of interrupt overhead. Duplex bandwidth sums H2C and
+Async latency begins before submission and ends after WAIT reaps the result,
+including queueing and the caller's result-collection delay. These measure
+different interfaces, not raw PCIe latency. CPU time is process accounting,
+not whole-machine CPU usage or a complete measure of interrupt overhead; async
+kernel-worker CPU is excluded, so lower process CPU is not proof of lower total
+CPU cost. Duplex bandwidth sums H2C and
 C2H bytes; it is not directly comparable to one-direction bandwidth. Tail latency
 with only 32 samples per worker is indicative; use more iterations for analysis.
 
 CI records performance without a fixed speed threshold. Functional correctness
 is a gate; performance comparisons need repeated runs on the same board, PCIe
 link configuration, kernel and workload. Reports in `dut-results.tar.gz` include
-`benchmark_dma.log`, `dma-benchmark.csv`, `dma-benchmark-environment.json` and DMA
-stats. The parent CI artifact also records the deployed driver/firmware/compiler
-commit IDs.
+`benchmark_dma-*.log`, three `dma-benchmark-*.csv` files, environment metadata and
+DMA stats. `dma-benchmark-comparison.csv` and `.md` compare throughput without a
+speed gate. The parent CI artifact also records deployed component commit IDs.
+The pure host-side comparison parser tests can run without a board:
+
+```sh
+python3 -m unittest discover -s tests -p test_compare_dma_benchmark.py
+```
