@@ -7,6 +7,8 @@ import unittest
 
 from dma_profile import FEATURES, MEMORY, STAGES, parse_memory, parse_profile
 from dma_tradeoff_report import tradeoffs
+from dma_matrix_report import report
+from dma_profile import cpu_delta
 from run_dma_matrix import build_cells
 from test_dma_matrix import profile_text
 
@@ -58,17 +60,43 @@ class ObservabilityTests(unittest.TestCase):
     def test_tradeoffs_use_matched_bare_and_optional_memory(self):
         config = dict(processes=1, bytes=4096, mode='h2c', interface='async', depth=64, repeat=0)
         bare = dict(config=dict(config, profiled=False), kernel=None, workers=[],
-                    aggregate_mib_s=100, latency_p95_ns=1000, wall_ns=100)
+                    aggregate_mib_s=100, latency_p95_ns=1000, wall_ns=100, submission_ns=20)
         sample = dict(config=dict(config, profiled=True, profile_mode='memory'),
                       kernel={'memory': parse_memory(memory_text())},
                       aggregate_mib_s=80, latency_p95_ns=1500, wall_ns=125)
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
-            tradeoffs(directory, [bare, sample])
+            sync = dict(bare, config=dict(config, interface='sync', depth=1, profiled=False), aggregate_mib_s=50, submission_ns=100)
+            tradeoffs(directory, [bare, sample, sync])
             row = next(csv.DictReader((directory / 'tradeoffs.csv').read_text().splitlines()))
             self.assertEqual(float(row['elapsed_change_pct']), 25)
+            self.assertEqual(float(row['throughput_vs_sync']), 2)
+            self.assertEqual(float(row['submission_speedup_vs_sync']), 5)
             self.assertEqual(row['diagnostic_peak_kernel_accounted_bytes'], '120')
             self.assertEqual(row['diagnostic_peak_pinned_page_ref_bytes'], '4096')
+
+    def test_memory_only_overview_reports_idle_as_unavailable(self):
+        config = dict(processes=1, bytes=4096, mode='h2c', interface='sync', depth=1,
+                      repeat=0, total_bytes=4096)
+        raw = profile_text().replace('enabled=0', 'enabled=0 features=8')
+        raw = raw.replace('n=2 ns=100 max=100 p50_hi=127 p95_hi=127',
+                          'n=0 ns=0 max=0 p50_hi=0 p95_hi=0')
+        raw = raw.replace('cycles=12500000 beats=100 n=2', 'cycles=0 beats=0 n=0')
+        kernel = parse_profile(raw, False, memory_text=memory_text().replace('features=15', 'features=8'))
+        cpu = cpu_delta({'cpu': [0] * 8, 'ctxt': 0}, {'cpu': [1] * 8, 'ctxt': 1})
+        base = dict(config=dict(config, profiled=False, profile_mode='bare'), kernel=None,
+                    workers=[dict(pid=1, slots=1, peak=1)], cpu=cpu, aggregate_mib_s=100,
+                    submission_ns=100, drain_after_submit_ns=0, wall_ns=100,
+                    latency_p50_ns=500, latency_p95_ns=1000, latency_p99_ns=1100,
+                    voluntary=0, involuntary=0, user_us=0, system_us=0, eagain=0, admission_ns=0)
+        observed = dict(base, config=dict(config, profiled=True, profile_mode='memory'), kernel=kernel)
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            (directory / 'metadata.json').write_text('{"config": {}}')
+            report(directory, [base, observed])
+            self.assertIn('N/A', (directory / 'summary.md').read_text())
+            self.assertTrue((directory / 'memory.csv').stat().st_size)
+            self.assertTrue((directory / 'tradeoffs.csv').stat().st_size)
 
 
 if __name__ == '__main__':
