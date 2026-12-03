@@ -10,6 +10,7 @@ import subprocess
 import time
 
 from dma_profile import FEATURES, STAGES, SYSFS, cpu_delta, cpu_snapshot, parse_profile, parse_channels
+from dma_diagnostics import DiagnosticSeries, idle_snapshot
 
 
 class NativeRun:
@@ -20,12 +21,20 @@ class NativeRun:
                                         stderr=self.error_file, bufsize=0, start_new_session=True)
         self.buffer = b''
 
-    def receive(self, stage, timeout):
+    def receive(self, stage, timeout, sampler=None):
         deadline = time.monotonic() + timeout
+        next_sample = time.monotonic() + 0.1
         while b'\n' not in self.buffer:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
                 raise TimeoutError(f'Native benchmark waiting for {stage}')
+            delay = min(remaining, max(0, next_sample - now)) if sampler else remaining
+            if not select.select([self.process.stdout], [], [], delay)[0]:
+                if sampler and time.monotonic() >= next_sample:
+                    sampler()
+                    next_sample = time.monotonic() + 0.1
+                continue
             data = os.read(self.process.stdout.fileno(), 65536)
             if not data:
                 raise RuntimeError(f'Native benchmark exited before {stage}; inspect stderr.log')
@@ -104,7 +113,8 @@ def run_cell(config, directory, executable, timeout=180):
     directory.mkdir(parents=True)
     command = [str(executable), '--controlled', '--processes', str(config['processes']),
                '--bytes', str(config['bytes']), '--total-bytes', str(config['total_bytes']),
-               '--mode', config['mode'], '--depth', str(config['depth'])]
+               '--mode', config['mode'], '--depth', str(config['depth']),
+               '--warmup', str(config.get('warmup', 4))]
     if config['interface'] == 'async':
         command += ['--async']
     (directory / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
@@ -127,12 +137,19 @@ def run_cell(config, directory, executable, timeout=180):
             profiling = True
         channel_path = SYSFS / 'dma_channels'
         before_channels = parse_channels(channel_path.read_text()) if not legacy and channel_path.exists() else None
+        series = DiagnosticSeries(dma_stats) if config.get('sample_series') and config['profiled'] else None
+        idle_before = idle_snapshot() if series else None
+        if series:
+            series.sample()
         before_dma, before_cpu = dma_stats(), cpu_snapshot()
         start = time.monotonic_ns()
         native.send('G')
-        native.receive('done', timeout)
+        native.receive('done', timeout, sampler=series.sample if series else None)
         end = time.monotonic_ns()
         after_cpu = cpu_snapshot()
+        if series:
+            series.sample()
+        idle_after = idle_snapshot() if series else None
         if profiling:
             stop_when_idle(control)
             profiling = False
@@ -186,6 +203,9 @@ def run_cell(config, directory, executable, timeout=180):
                     raise ValueError('Physical PMON counts do not match direction totals')
         result.update(channels_before=before_channels, channels_after=after_channels, config=config, cpu=cpu_delta(before_cpu, after_cpu), kernel=profile,
                       cpu_window_ns=end - start, stats_before=before_dma, stats_after=after_dma)
+        if series:
+            result['diagnostic_series'] = dict(samples=series.samples, start_ns=start, end_ns=end,
+                                               idle_before=idle_before, idle_after=idle_after)
         (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         return result
     finally:

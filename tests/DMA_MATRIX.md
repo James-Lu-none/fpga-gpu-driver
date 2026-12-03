@@ -259,3 +259,16 @@ Use `--sync-only`; polling is a diagnostic baseline, not the old unsafe binary.
 Polling must complete every transfer with zero DMA IRQs; start_irq and irq_resume
 have no samples, while completion_wait measures polling elapsed time. Compare
 caller CPU time per operation or byte and wall time, not CPU percentages alone.
+
+## Final matched evaluation helpers
+
+`--async-only` selects only the requested async depths while preserving profiling
+and correctness checks. `--warmup 16` uses unmeasured warmup operations per process.
+`--diagnostic-series` samples cumulative system CPU ticks, DMA completions and
+scaling_cur_freq (reported policy frequency, not hardware residency) approximately
+every 100 ms, and optional thermal zone values approximately every second, only
+inside profiled passes. Raw monotonic timestamps and before/after cpuidle counters
+are preserved in results.jsonl. Missing sysfs interfaces remain unavailable.
+These observations perturb timing and must not be combined with bare performance.
+No governor or frequency limits are changed by the harness; policy settings are
+recorded in metadata. CPU accounting is not energy measurement.

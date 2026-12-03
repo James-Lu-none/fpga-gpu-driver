@@ -47,6 +47,20 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual({c['profile_mode'] for c in cells}, {'bare', 'all'})
         self.assertFalse(any(c['legacy_sync'] for c in cells))
 
+    def test_final_async_only_and_diagnostic_sampling(self):
+        args = argparse.Namespace(processes=[1, 4, 16], extra_processes=[],
+            extra_max_bytes=4096, sizes=[1048576], depths=[8, 64],
+            modes=['h2c'], repeats=1, total_bytes=4 * 1024 ** 3,
+            seed=0, async_only=True, legacy_sync=False, bare_only=False,
+            profile_modes=['all'], diagnostic_series=True, warmup=16)
+        cells = build_cells(args)
+        self.assertEqual(len(cells), 12)
+        self.assertEqual({c['interface'] for c in cells}, {'async'})
+        self.assertEqual({c['depth'] for c in cells}, {8, 64})
+        self.assertTrue(all(c['sample_series'] == c['profiled'] for c in cells))
+        self.assertTrue(all(c['warmup'] == 16 for c in cells))
+        self.assertTrue(all(c['operations_per_process'] * c['processes'] == 4096 for c in cells))
+
     def test_hardware_idle_comes_from_counter_cycles(self):
         p = parse_profile(profile_text(), True)
         self.assertAlmostEqual(p['engines']['h2c']['run_idle_ratio'], 0.9)
