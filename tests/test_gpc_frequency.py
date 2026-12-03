@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
+import select
 from pathlib import Path
 import subprocess
 import sys
@@ -73,7 +74,7 @@ def main():
             expected = 128 if hz == 62500000 else 256
             if abs(after['measured_edges'] - expected) > 4:
                 raise AssertionError('Selected rate was not measured on the GPC clock')
-        records.append({'requested_hz': hz, 'store_wall_ns': elapsed, 'before': before, 'after': after})
+        records.append({'requested_hz': hz, 'store_start_ns': start, 'store_wall_ns': elapsed, 'before': before, 'after': after})
 
     def run_kernel(name, label):
         with (args.output / (label + '.log')).open('w') as log:
@@ -106,15 +107,42 @@ def main():
             future.result()
         # Raw DMA uses independent VRAM addresses; do not overlap this phase
         # with the GPU allocator's buffers. IRQs still share the same MSI.
+        def dma_done():
+            counters = dict(field.split('=', 1) for field in (DEVICE / 'dma_stats').read_text().split())
+            return int(counters['h2c_done']) + int(counters['c2h_done'])
+
         with (args.output / 'concurrent-dma.log').open('w') as log:
             process = subprocess.Popen(['./benchmark_dma_process', '--processes', '4', '--bytes', '4096',
-                '--total-bytes', str(32 * 1024 * 1024), '--mode', 'duplex', '--async', '--depth', '8'],
-                stdout=log, stderr=subprocess.STDOUT)
+                '--total-bytes', str(128 * 1024 * 1024), '--mode', 'duplex', '--async', '--depth', '8',
+                '--controlled'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
             try:
+                if not select.select([process.stdout], [], [], 10)[0]:
+                    raise RuntimeError('DMA workers did not reach their ready barrier')
+                ready = process.stdout.readline()
+                log.write(ready)
+                if json.loads(ready) != {'stage': 'ready'}:
+                    raise RuntimeError('DMA preparation failed')
+                prepared = dma_done()
+                process.stdin.write('G')
+                process.stdin.flush()
+                deadline = time.monotonic() + 2
+                while dma_done() == prepared and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                before_switches = dma_done()
+                if before_switches == prepared:
+                    raise RuntimeError('DMA did not start after the ready barrier')
                 for iteration in range(24):
                     change(62500000 if iteration % 2 == 0 else 125000000)
-                if process.wait(timeout=60):
+                after_switches = dma_done()
+                if after_switches <= before_switches:
+                    raise AssertionError('No DMA progress during the frequency request interval')
+                remaining, _ = process.communicate(input='V', timeout=60)
+                log.write(remaining)
+                if process.returncode:
                     raise RuntimeError('DMA payload/guard validation failed during clock switching')
+                (args.output / 'concurrent-dma.json').write_text(json.dumps({
+                    'prepared_done': prepared, 'before_switches_done': before_switches,
+                    'after_switches_done': after_switches}, indent=2) + '\n')
             finally:
                 if process.poll() is None:
                     process.kill()
