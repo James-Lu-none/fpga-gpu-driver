@@ -35,7 +35,8 @@ void fpgagpu_frequency_init(struct fpgagpu_dev *dev)
 }
 
 /* XDMA may ACK a user source before its request register is read. Check the
- * persistent sequence on any device MSI while a transition is outstanding. */
+ * persistent sequence on any device MSI while a transition is outstanding.
+ */
 void fpgagpu_frequency_irq(struct fpgagpu_dev *dev)
 {
 	unsigned long flags;
@@ -55,14 +56,16 @@ void fpgagpu_frequency_irq(struct fpgagpu_dev *dev)
 		dev->frequency_waiting = false;
 		atomic64_inc(&dev->frequency_wakeups);
 		/* Complete under this lock: a timed-out caller cannot re-arm the
-		 * completion between our sequence check and the wakeup. */
+		 * completion between our sequence check and the wakeup.
+		 */
 		complete(&dev->frequency_finished);
 	}
 	spin_unlock_irqrestore(&dev->frequency_irq_lock, flags);
 }
 
 /* Lock order: io_sem read -> frequency_lock -> frequency_irq_lock. IRQ takes
- * only the last lock. DMA engines never take frequency_lock. */
+ * only the last lock. DMA engines never take frequency_lock.
+ */
 static int frequency_lock(struct fpgagpu_dev *dev)
 {
 	if (down_read_interruptible(&dev->io_sem))
@@ -92,7 +95,10 @@ static ssize_t gpc_frequency_hz_show(struct device *device,
 
 	if (ret)
 		return ret;
-	ret = dev->frequency_supported ? sysfs_emit(buf, "%u\n", frequency_read(dev, FREQ_HZ)) : -EOPNOTSUPP;
+	if (dev->frequency_supported)
+		ret = sysfs_emit(buf, "%u\n", frequency_read(dev, FREQ_HZ));
+	else
+		ret = -EOPNOTSUPP;
 	frequency_unlock(dev);
 	return ret;
 }
@@ -113,13 +119,23 @@ static ssize_t gpc_frequency_hz_store(struct device *device,
 	ret = frequency_lock(dev);
 	if (ret)
 		return ret;
-	if (!dev->frequency_supported) { ret = -EOPNOTSUPP; goto out; }
+	if (!dev->frequency_supported) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
 	status = frequency_read(dev, FREQ_STATUS);
-	if (dev->frequency_failed || (status & FREQ_FAULT)) { ret = -EIO; goto out; }
-	if (status & FREQ_BUSY) { ret = -EBUSY; goto out; }
+	if (dev->frequency_failed || (status & FREQ_FAULT)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (status & FREQ_BUSY) {
+		ret = -EBUSY;
+		goto out;
+	}
 	expected = frequency_read(dev, FREQ_SEQ) + 1;
 	/* Arming and IRQ completion share a short spinlock. No sleeping lock is
-	 * held by the ISR, and a late IRQ cannot finish a different sequence. */
+	 * held by the ISR, and a late IRQ cannot finish a different sequence.
+	 */
 	spin_lock_irqsave(&dev->frequency_irq_lock, flags);
 	reinit_completion(&dev->frequency_finished);
 	dev->frequency_expected = expected;
@@ -128,8 +144,10 @@ static ssize_t gpc_frequency_hz_store(struct device *device,
 	iowrite32(hz, dev->csr_base + FPGAGPU_CP_IRQ_OFFSET + FREQ_REQUEST);
 	frequency_read(dev, FREQ_STATUS); /* Flush the posted command. */
 	/* The hardware bounds drain/release to 100 ms each. Finish this one
-	 * transaction before returning, even if the writing task receives a signal. */
-	ret = wait_for_completion_timeout(&dev->frequency_finished, msecs_to_jiffies(500)) ? 0 : -ETIMEDOUT;
+	 * transaction before returning, even if the writing task receives a signal.
+	 */
+	ret = wait_for_completion_timeout(&dev->frequency_finished,
+					  msecs_to_jiffies(500)) ? 0 : -ETIMEDOUT;
 	spin_lock_irqsave(&dev->frequency_irq_lock, flags);
 	dev->frequency_waiting = false;
 	spin_unlock_irqrestore(&dev->frequency_irq_lock, flags);
@@ -143,14 +161,23 @@ static ssize_t gpc_frequency_hz_store(struct device *device,
 	    !(status & FREQ_DONE) || (status & FREQ_BUSY)) {
 		dev->frequency_failed = true;
 		ret = -EPROTO;
-	} else switch ((status >> 8) & 0xff) {
+		goto out;
+	}
+	switch ((status >> 8) & 0xff) {
 	case 0:
 		ret = frequency_read(dev, FREQ_HZ) == hz ? 0 : -EPROTO;
-		if (ret) dev->frequency_failed = true;
+		if (ret)
+			dev->frequency_failed = true;
 		break;
-	case 1: ret = -EINVAL; break;
-	case 2: ret = -EBUSY; break; /* Old clock verified; workload may still run. */
-	default: ret = -EIO; break; /* Hardware keeps ingress frozen on a fault. */
+	case 1:
+		ret = -EINVAL;
+		break;
+	case 2:
+		ret = -EBUSY; /* Old clock verified; workload may still run. */
+		break;
+	default:
+		ret = -EIO; /* Hardware keeps ingress frozen on a fault. */
+		break;
 	}
 out:
 	frequency_unlock(dev);

@@ -2,7 +2,7 @@
 #include "../include/kmd/fpgagpu_frequency.h"
 
 /*
- * One MSI carries DMA channel and firmware user events. Status/acknowledgement
+ * One MSI carries DMA, firmware and frequency events. Status/acknowledgment
  * for DMA lives in fpgagpu_dma_irq(); no sleeping mutex is taken in this ISR.
  */
 irqreturn_t fpgagpu_irq_handler(int irq, void *dev_id)
