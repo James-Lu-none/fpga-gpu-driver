@@ -89,7 +89,7 @@ def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
     for name, engine in result['engines'].items():
         if engine['invalid'] or (engine['n'] and not engine['cycles']):
             raise ValueError(f'Invalid/unsupported hardware PMON: {name}')
-        ratio = engine['cycles'] / (clock * window) if features & 4 else None
+        ratio = engine['cycles'] / (clock * window * engine.get('channels', 1)) if features & 4 else None
         if ratio is None:
             if any(engine[key] for key in ('cycles', 'beats', 'n', 'invalid')):
                 raise ValueError('PMON counters present while disabled')

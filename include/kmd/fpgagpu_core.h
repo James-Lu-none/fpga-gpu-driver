@@ -100,6 +100,7 @@ extern int queue_mode;
  */
 struct fpgagpu_context {
     struct fpgagpu_dev *dev;
+    unsigned int dma_engine[2]; /* fixed direction affinity preserves per-context FIFO */
     /* Async result ownership; device dma_queue_lock protects these fields. */
     struct list_head dma_requests;
     unsigned int dma_request_count;
@@ -141,6 +142,7 @@ struct fpgagpu_profile;
  * active is the hardware request. pending_list holds prepared async jobs only.
  */
 struct fpgagpu_dma_engine {
+    bool present;
     struct mutex lock;
     spinlock_t irq_lock;
     struct fpgagpu_dma_request *active;
@@ -171,7 +173,9 @@ struct fpgagpu_dev {
     spinlock_t global_lock;          /* serialize firmware ring producers */
     struct rw_semaphore io_sem;      /* readers: file operations; writer: remove */
     bool disconnected;
-    struct fpgagpu_dma_engine dma[2]; /* H2C and C2H channel 0 */
+    struct fpgagpu_dma_engine dma[FPGAGPU_DMA_MAX_ENGINES]; /* H2C0,C2H0,H2C1,C2H1 */
+    unsigned int dma_usable_channels[2];
+    atomic_t next_dma_context;
     unsigned int dma_hw_channels[2]; /* discovered, not inferred from PCI device ID */
     u32 dma_irq_mask;
     atomic64_t live_dma_requests;
@@ -200,9 +204,9 @@ extern struct class *g_fpgagpu_class;
 #define g_fpgagpu_class g_fpgagpu_class
 
 long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
-int fpgagpu_dma_transfer(struct fpgagpu_dev *dev, const struct fpgagpu_dma_param *dma_param,
+int fpgagpu_dma_transfer(struct fpgagpu_context *ctx, const struct fpgagpu_dma_param *dma_param,
                          u64 entered_ns);
-int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
+int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
                        const struct fpgagpu_dma_param *param, bool longterm, u64 entered_ns,
                        struct fpgagpu_dma_request **result);
 int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req);

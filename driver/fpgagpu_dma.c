@@ -39,6 +39,11 @@ static unsigned int irq_drop_mask;
 module_param(irq_drop_mask, uint, 0600);
 MODULE_PARM_DESC(irq_drop_mask, "Test only: bit 0/1 drops the next H2C/C2H completion wakeup");
 
+/* A read-only limit enables a one-versus-two-channel comparison on one image. */
+static unsigned int dma_channel_limit = FPGAGPU_DMA_MAX_PER_DIR;
+module_param(dma_channel_limit, uint, 0444);
+MODULE_PARM_DESC(dma_channel_limit, "Usable channels per direction (1 or 2); hardware IRQ packing is still discovered");
+
 struct fpgagpu_dma_config {
 	unsigned int index;
 	u32 base;
@@ -51,6 +56,8 @@ static const struct fpgagpu_dma_config dma_configs[] = {
 	/* FROM_DEVICE means the FPGA writes host RAM, so user pages must be writable. */
 	{ .index = 1, .base = 0x1000, .direction = DMA_FROM_DEVICE,
 	  .gup_flags = FOLL_WRITE },
+	{ .index = 2, .base = 0x100, .direction = DMA_TO_DEVICE, .gup_flags = 0 },
+	{ .index = 3, .base = 0x1100, .direction = DMA_FROM_DEVICE, .gup_flags = FOLL_WRITE },
 };
 
 /* IRQ packing depends on the number of H2C channels, not the software index. */
@@ -66,6 +73,7 @@ static u32 channel_irq_mask(struct fpgagpu_dev *dev, const struct fpgagpu_dma_co
  */
 struct fpgagpu_dma_request {
 	u64 entered_ns;
+	unsigned int engine_index;
 	u64 start_ns, notified_ns, wait_end_ns;
 	bool memory_profiled;
 	size_t page_vector_bytes;
@@ -91,16 +99,11 @@ struct fpgagpu_dma_request {
 	u32 completed;
 };
 
-static const struct fpgagpu_dma_config *select_channel(u32 direction)
+static const struct fpgagpu_dma_config *select_channel(struct fpgagpu_context *ctx, u32 direction)
 {
-	switch (direction) {
-	case FPGAGPU_DMA_TO_DEVICE:
-		return &dma_configs[0];
-	case FPGAGPU_DMA_FROM_DEVICE:
-		return &dma_configs[1];
-	default:
+	if (direction > FPGAGPU_DMA_FROM_DEVICE)
 		return NULL;
-	}
+	return &dma_configs[ctx->dma_engine[direction]];
 }
 
 /* The engine must no longer be able to access this request. */
@@ -172,6 +175,7 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	if (!req)
 		return -ENOMEM;
 	req->owner = dev;
+	req->engine_index = cfg->index;
 	req->entered_ns = entered_ns;
 	req->memory_profiled = fpgagpu_profile_has(dev, FPGAGPU_PROFILE_MEMORY);
 	if (req->memory_profiled)
@@ -201,7 +205,7 @@ static int request_prepare(struct fpgagpu_dev *dev,
 				    nr_pages, cfg->gup_flags |
 				    (longterm ? FOLL_LONGTERM : 0), req->pages);
 	if (stage_ns)
-		fpgagpu_profile_record(dev, PROFILE_PIN + cfg->index, ktime_get_ns() - stage_ns);
+		fpgagpu_profile_record(dev, PROFILE_PIN + cfg->index % 2, ktime_get_ns() - stage_ns);
 	if (pinned < 0) {
 		ret = pinned;
 		goto out_release;
@@ -235,7 +239,7 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	if (ret)
 		goto out_release;
 	if (stage_ns)
-		fpgagpu_profile_record(dev, PROFILE_MAP + cfg->index, ktime_get_ns() - stage_ns);
+		fpgagpu_profile_record(dev, PROFILE_MAP + cfg->index % 2, ktime_get_ns() - stage_ns);
 	req->mapped = true;
 	req->mapped_bytes = param->size;
 	if (req->memory_profiled)
@@ -247,7 +251,7 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	req->descs = dma_alloc_coherent(&req->pdev->dev, req->desc_bytes,
 					&req->desc_dma, GFP_KERNEL);
 	if (stage_ns)
-		fpgagpu_profile_record(dev, PROFILE_DESC + cfg->index, ktime_get_ns() - stage_ns);
+		fpgagpu_profile_record(dev, PROFILE_DESC + cfg->index % 2, ktime_get_ns() - stage_ns);
 	if (!req->descs) {
 		ret = -ENOMEM;
 		goto out_release;
@@ -361,7 +365,7 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 		u32 status, count;
 		bool terminal;
 
-		if (!(sources & channel_irq_mask(dev, cfg)))
+		if (!engine->present || !(sources & channel_irq_mask(dev, cfg)))
 			continue;
 		/* Mask only this source; the other channel and firmware remain enabled. */
 		iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
@@ -371,7 +375,7 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 		 * spin_unlock_irqrestore() restores the previous local IRQ state in flags.
 		 */
 		fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma));
+				       4 + (engine - dev->dma) % 2);
 		req = engine->active;
 		if (!req || !req->armed)
 			goto out_unlock;
@@ -391,7 +395,7 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 			 * It also works if the IRQ arrives before the caller starts waiting.
 			 */
 			if (status == U32_MAX || (status & CH_ERRORS) ||
-			    !drop_completion(i)) {
+			    !drop_completion(i % 2)) {
 				if (req->entered_ns)
 					req->notified_ns = ktime_get_ns();
 				complete(&req->finished);
@@ -427,7 +431,7 @@ static int request_run(struct fpgagpu_dev *dev,
 		return -EBUSY;
 
 	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma));
+				       4 + (engine - dev->dma) % 2);
 	iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
 	/* Drop old latched events before publishing the new IRQ/request association. */
@@ -461,17 +465,17 @@ static int request_run(struct fpgagpu_dev *dev,
 		wait_end = ktime_get_ns();
 		req->wait_end_ns = wait_end;
 		if (waited > 0 && req->notified_ns) {
-			fpgagpu_profile_record(dev, PROFILE_START_IRQ + cfg->index,
+			fpgagpu_profile_record(dev, PROFILE_START_IRQ + cfg->index % 2,
 					      req->notified_ns - req->start_ns);
-			fpgagpu_profile_record(dev, PROFILE_IRQ_RESUME + cfg->index,
+			fpgagpu_profile_record(dev, PROFILE_IRQ_RESUME + cfg->index % 2,
 					      wait_end - req->notified_ns);
 		}
-		fpgagpu_profile_record(dev, PROFILE_IRQ_WAIT + cfg->index, wait_end - wait_start);
-		fpgagpu_profile_record(dev, PROFILE_ENTER_WAIT + cfg->index, wait_end - req->entered_ns);
+		fpgagpu_profile_record(dev, PROFILE_IRQ_WAIT + cfg->index % 2, wait_end - wait_start);
+		fpgagpu_profile_record(dev, PROFILE_ENTER_WAIT + cfg->index % 2, wait_end - req->entered_ns);
 	}
 	/* Retire the IRQ cookie before any resource can be released/reused. */
 	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma));
+				       4 + (engine - dev->dma) % 2);
 	req->armed = false;
 	iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
@@ -499,7 +503,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	/* An IRQ may still hold req even after masking: wait before detaching/freeing it. */
 	synchronize_irq(dev->irq);
 	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma));
+				       4 + (engine - dev->dma) % 2);
 	engine->active = NULL;
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 	if (stop_ret) {
@@ -524,10 +528,11 @@ static int request_run(struct fpgagpu_dev *dev,
 }
 
 /* Must run in the submitting process, where host_vaddr belongs to current->mm. */
-int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
+int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
 			const struct fpgagpu_dma_param *param, bool longterm, u64 entered_ns,
 			struct fpgagpu_dma_request **result)
 {
+	struct fpgagpu_dev *dev = ctx->dev;
 	const struct fpgagpu_dma_config *cfg;
 	struct fpgagpu_dma_request *req;
 	int ret;
@@ -539,7 +544,7 @@ int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
 	    param->ddr3_addr >= FPGAGPU_VRAM_TOTAL_SIZE ||
 	    param->size > FPGAGPU_VRAM_TOTAL_SIZE - param->ddr3_addr)
 		return -EINVAL;
-	cfg = select_channel(param->direction);
+	cfg = select_channel(ctx, param->direction);
 	if (!cfg)
 		return -EINVAL;
 	ret = request_prepare(dev, cfg, param, longterm, entered_ns, &req);
@@ -547,7 +552,7 @@ int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
 		return ret;
 	build_descriptors(req, param->ddr3_addr);
 	if (prepare_ns)
-		fpgagpu_profile_record(dev, PROFILE_PREPARE + cfg->index, ktime_get_ns() - prepare_ns);
+		fpgagpu_profile_record(dev, PROFILE_PREPARE + cfg->index % 2, ktime_get_ns() - prepare_ns);
 	*result = req;
 	return 0;
 }
@@ -556,7 +561,7 @@ int fpgagpu_dma_prepare(struct fpgagpu_dev *dev,
 int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req)
 {
 	const struct fpgagpu_dma_config *cfg =
-		&dma_configs[req->direction == DMA_FROM_DEVICE];
+		&dma_configs[req->engine_index];
 	struct fpgagpu_dma_engine *engine = &dev->dma[cfg->index];
 	u64 lock_start = req->entered_ns ? ktime_get_ns() : 0, acquired = 0, hold_end;
 	int ret;
@@ -572,16 +577,16 @@ int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req
 	}
 	if (lock_start) {
 		acquired = ktime_get_ns();
-		fpgagpu_profile_record(dev, PROFILE_ENGINE_ACQUIRE + cfg->index, acquired - lock_start);
+		fpgagpu_profile_record(dev, PROFILE_ENGINE_ACQUIRE + cfg->index % 2, acquired - lock_start);
 	}
 	ret = request_run(dev, cfg, req);
 	if (req->wait_end_ns)
-		fpgagpu_profile_record(dev, PROFILE_RETIRE + cfg->index, ktime_get_ns() - req->wait_end_ns);
+		fpgagpu_profile_record(dev, PROFILE_RETIRE + cfg->index % 2, ktime_get_ns() - req->wait_end_ns);
 	/* Timestamp before unlock: a newly runnable owner may preempt us there. */
 	hold_end = acquired ? ktime_get_ns() : 0;
 	mutex_unlock(&engine->lock);
 	if (acquired)
-		fpgagpu_profile_record(dev, PROFILE_ENGINE_HOLD + cfg->index, hold_end - acquired);
+		fpgagpu_profile_record(dev, PROFILE_ENGINE_HOLD + cfg->index % 2, hold_end - acquired);
 	return ret;
 }
 
@@ -593,15 +598,15 @@ void fpgagpu_dma_release(struct fpgagpu_dma_request *req)
 }
 
 /* Existing ioctl stays synchronous; sharing helpers does not change its ABI. */
-int fpgagpu_dma_transfer(struct fpgagpu_dev *dev,
+int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
 			 const struct fpgagpu_dma_param *param, u64 entered_ns)
 {
 	struct fpgagpu_dma_request *req;
-	int ret = fpgagpu_dma_prepare(dev, param, false, entered_ns, &req);
+	int ret = fpgagpu_dma_prepare(ctx, param, false, entered_ns, &req);
 
 	if (ret)
 		return ret;
-	ret = fpgagpu_dma_execute(dev, req);
+	ret = fpgagpu_dma_execute(ctx->dev, req);
 	fpgagpu_dma_release(req);
 	return ret;
 }
@@ -612,6 +617,9 @@ int fpgagpu_dma_init(struct fpgagpu_dev *dev)
 	unsigned int i;
 	int ret;
 
+	if (!dma_channel_limit || dma_channel_limit > FPGAGPU_DMA_MAX_PER_DIR)
+		return -EINVAL;
+	atomic_set(&dev->next_dma_context, 0);
 	fpgagpu_irq_disable(dev);
 	for (i = 0; i < 2; ++i) {
 		unsigned int channel;
@@ -630,19 +638,17 @@ int fpgagpu_dma_init(struct fpgagpu_dev *dev)
 		}
 		if (!dev->dma_hw_channels[i])
 			return -ENODEV;
+		dev->dma_usable_channels[i] = min(dev->dma_hw_channels[i], dma_channel_limit);
 	}
-	dev->dma_irq_mask = BIT(0) | BIT(dev->dma_hw_channels[0]);
+	dev->dma_irq_mask = 0;
 	dev_info(&dev->pci_dev->dev, "XDMA detected %u H2C, %u C2H channels\n",
 		dev->dma_hw_channels[0], dev->dma_hw_channels[1]);
 	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
 		mutex_init(&dev->dma[i].lock);
 		spin_lock_init(&dev->dma[i].irq_lock);
-	}
-	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
-		iowrite32(0, dev->dma_base + dma_configs[i].base + CH_IRQ_ENABLE);
-		ret = stop_channel(dev, &dma_configs[i]);
-		if (ret)
-			return ret;
+		dev->dma[i].present = i / 2 < dev->dma_hw_channels[i % 2];
+		if (dev->dma[i].present)
+			dev->dma_irq_mask |= channel_irq_mask(dev, &dma_configs[i]);
 	}
 	return 0;
 }
@@ -655,8 +661,11 @@ void fpgagpu_dma_shutdown(struct fpgagpu_dev *dev)
 	fpgagpu_irq_disable(dev);
 	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
 		struct fpgagpu_dma_request *req = dev->dma[i].quarantined;
-		int ret = stop_channel(dev, &dma_configs[i]);
+		int ret;
 
+		if (!dev->dma[i].present)
+			continue;
+		ret = stop_channel(dev, &dma_configs[i]);
 		if (!req)
 			continue;
 		if (ret) {

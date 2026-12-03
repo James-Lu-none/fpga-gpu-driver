@@ -44,10 +44,10 @@ int fpgagpu_profile_init(struct fpgagpu_dev *dev)
 	raw_spin_lock_init(&p->pending_lock);
 	p->addresses[0] = &dev->dma_queue_lock;
 	p->addresses[1] = &dev->io_sem;
-	for (i = 0; i < 2; ++i) {
+	for (i = 0; i < FPGAGPU_DMA_MAX_ENGINES; ++i) {
 		p->addresses[2 + i] = &dev->dma[i].lock;
-		p->addresses[4 + i] = &dev->dma[i].irq_lock;
-		p->addresses[6 + i] = &dev->dma[i].pending_lock;
+		p->addresses[2 + FPGAGPU_DMA_MAX_ENGINES + i] = &dev->dma[i].irq_lock;
+		p->addresses[2 + 2 * FPGAGPU_DMA_MAX_ENGINES + i] = &dev->dma[i].pending_lock;
 	}
 	dev->profile = p;
 	dev->profile_features = FPGAGPU_PROFILE_ALL;
@@ -79,6 +79,7 @@ void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
 	data_lo = ioread32(base + 0xcc);
 	cycles = ((u64)(cycles_hi & GENMASK(9, 0)) << 32) | cycles_lo;
 	beats = ((u64)(data_hi & GENMASK(9, 0)) << 32) | data_lo;
+	channel %= 2;
 	atomic64_inc(&p->transfers[channel]);
 	if (!success || cycles_hi == U32_MAX || data_hi == U32_MAX ||
 	    (cycles_hi & BIT(16)) || (data_hi & BIT(16)) || !cycles || !beats) {
@@ -213,8 +214,8 @@ ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf)
 			fpgagpu_histogram_percentile(h, 95));
 	}
 	for (i = 0; i < 2; ++i)
-		n += sysfs_emit_at(buf, n, "engine=%s cycles=%lld beats=%lld n=%lld invalid=%lld\n",
-			i ? "c2h" : "h2c", atomic64_read(&p->cycles[i]),
+		n += sysfs_emit_at(buf, n, "engine=%s channels=%u cycles=%lld beats=%lld n=%lld invalid=%lld\n",
+			i ? "c2h" : "h2c", dev->dma_hw_channels[i], atomic64_read(&p->cycles[i]),
 			atomic64_read(&p->data_beats[i]), atomic64_read(&p->transfers[i]),
 			atomic64_read(&p->invalid[i]));
 	up_read(&dev->io_sem);

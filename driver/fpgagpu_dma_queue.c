@@ -69,7 +69,7 @@ static void channel_work(struct work_struct *work)
 	struct fpgagpu_dma_job *job;
 
 	for (;;) {
-		fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma));
+		fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma) % 2);
 		if (list_empty(&engine->pending_list)) {
 			spin_unlock(&engine->pending_lock);
 			return;
@@ -81,7 +81,7 @@ static void channel_work(struct work_struct *work)
 			fpgagpu_memory_change(dev, MEM_PENDING, -1);
 		spin_unlock(&engine->pending_lock);
 		if (job->queued_ns)
-			fpgagpu_profile_record(dev, PROFILE_QUEUE_WAIT + (engine - dev->dma),
+			fpgagpu_profile_record(dev, PROFILE_QUEUE_WAIT + (engine - dev->dma) % 2,
 					      ktime_get_ns() - job->queued_ns);
 
 		/* No user virtual-address access here: SUBMIT already pinned/mapped it. */
@@ -112,7 +112,7 @@ int fpgagpu_dma_queue_init(struct fpgagpu_dev *dev)
 
 	mutex_init(&dev->dma_queue_lock);
 	dev->dma_wq = alloc_workqueue("fpgagpu-%s", WQ_UNBOUND | WQ_MEM_RECLAIM,
-				    2, pci_name(dev->pci_dev));
+				    dev->dma_usable_channels[0] + dev->dma_usable_channels[1], pci_name(dev->pci_dev));
 	if (!dev->dma_wq)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(dev->dma); ++i) {
@@ -135,6 +135,12 @@ void fpgagpu_dma_queue_shutdown(struct fpgagpu_dev *dev)
 
 void fpgagpu_dma_context_init(struct fpgagpu_context *ctx)
 {
+	unsigned int direction, slot = (unsigned int)atomic_inc_return(&ctx->dev->next_dma_context) - 1;
+
+	/* One direction stays FIFO on one engine for the lifetime of this open(). */
+	for (direction = 0; direction < 2; ++direction)
+		ctx->dma_engine[direction] = fpgagpu_dma_index(direction,
+			slot % ctx->dev->dma_usable_channels[direction]);
 	INIT_LIST_HEAD(&ctx->dma_requests);
 }
 
@@ -175,7 +181,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	    input.transfer.direction > FPGAGPU_DMA_FROM_DEVICE ||
 	    !input.transfer.size || input.transfer.size > FPGAGPU_DMA_ASYNC_MAX_BYTES)
 		return -EINVAL;
-	engine = &dev->dma[input.transfer.direction];
+	engine = &dev->dma[ctx->dma_engine[input.transfer.direction]];
 	if (READ_ONCE(engine->faulted))
 		return -EIO;
 	job = kzalloc(sizeof(*job), GFP_KERNEL);
@@ -216,7 +222,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	mutex_unlock(&dev->dma_queue_lock);
 
 	/* Long-term pin rules exclude memory unsuitable for potentially queued DMA. */
-	ret = fpgagpu_dma_prepare(dev, &input.transfer, true, entered_ns, &job->request);
+	ret = fpgagpu_dma_prepare(ctx, &input.transfer, true, entered_ns, &job->request);
 	if (ret)
 		goto out_uncharge;
 	mutex_lock(&dev->dma_queue_lock);
@@ -229,7 +235,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	}
 	list_add_tail(&job->context_node, &ctx->dma_requests);
 	refcount_inc(&job->refs); /* pending list/worker owns its own reference */
-	fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma));
+	fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma) % 2);
 	job->queued_ns = fpgagpu_profile_now(dev);
 	if (job->memory_profiled)
 		fpgagpu_memory_change(dev, MEM_PENDING, 1);

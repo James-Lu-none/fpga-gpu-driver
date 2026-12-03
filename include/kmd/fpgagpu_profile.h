@@ -66,7 +66,7 @@ struct fpgagpu_profile {
 	struct fpgagpu_histogram metric[FPGAGPU_PROFILE_METRICS];
 	struct fpgagpu_lock_profile locks[FPGAGPU_PROFILE_LOCKS];
 	struct fpgagpu_lock_pending pending[FPGAGPU_PROFILE_PENDING];
-	void *addresses[FPGAGPU_PROFILE_LOCKS];
+	void *addresses[2 + 3 * FPGAGPU_DMA_MAX_ENGINES];
 	raw_spinlock_t pending_lock;
 	atomic64_t cycles[2], data_beats[2], transfers[2], invalid[2], lost;
 	u64 start_ns, end_ns;

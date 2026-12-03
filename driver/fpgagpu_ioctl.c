@@ -26,7 +26,7 @@ static long fpgagpu_dispatch_ioctl(struct file *file, unsigned int cmd, unsigned
                 return -EFAULT;
             }
 
-            return fpgagpu_dma_transfer(dev, &dma_param, entered_ns);
+            return fpgagpu_dma_transfer(ctx, &dma_param, entered_ns);
         }
         
         case fpgagpu_IOC_SUBMIT_CMD: {

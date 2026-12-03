@@ -21,25 +21,32 @@ static ssize_t dma_stats_show(struct device *device,
 			      struct device_attribute *attr, char *buf)
 {
 	struct fpgagpu_dev *dev = container_of(device, struct fpgagpu_dev, chardev);
-	struct fpgagpu_dma_engine *h = &dev->dma[0], *c = &dev->dma[1];
+	s64 counters[2][5] = {};
+	unsigned int faulted[2] = {}, i, d;
 
-	/*
-	 * sysfs_emit() formats a sysfs read. atomic64_read() reads counters that
-	 * IRQ/process code can update concurrently. READ_ONCE() forces one load
-	 * of each flag; it is not a lock. This is not an atomic snapshot of all fields.
-	 */
+	for (i = 0; i < ARRAY_SIZE(dev->dma); ++i) {
+		struct fpgagpu_dma_engine *engine = &dev->dma[i];
+
+		if (!engine->present)
+			continue;
+		d = i % 2;
+		counters[d][0] += atomic64_read(&engine->irqs);
+		counters[d][1] += atomic64_read(&engine->done);
+		counters[d][2] += atomic64_read(&engine->timeouts);
+		counters[d][3] += atomic64_read(&engine->errors);
+		counters[d][4] += atomic64_read(&engine->drain_failures);
+		faulted[d] |= READ_ONCE(engine->faulted);
+	}
+	/* Aggregate live counters are observational, not one atomic snapshot. */
 	return sysfs_emit(buf,
 		"h2c_irqs=%lld c2h_irqs=%lld h2c_done=%lld c2h_done=%lld "
 		"h2c_timeouts=%lld c2h_timeouts=%lld h2c_errors=%lld c2h_errors=%lld "
 		"h2c_drain_failures=%lld c2h_drain_failures=%lld "
 		"h2c_faulted=%u c2h_faulted=%u live_requests=%lld "
 		"async_jobs=%u async_bytes=%llu\n",
-		atomic64_read(&h->irqs), atomic64_read(&c->irqs),
-		atomic64_read(&h->done), atomic64_read(&c->done),
-		atomic64_read(&h->timeouts), atomic64_read(&c->timeouts),
-		atomic64_read(&h->errors), atomic64_read(&c->errors),
-		atomic64_read(&h->drain_failures), atomic64_read(&c->drain_failures),
-		READ_ONCE(h->faulted), READ_ONCE(c->faulted),
+		counters[0][0], counters[1][0], counters[0][1], counters[1][1],
+		counters[0][2], counters[1][2], counters[0][3], counters[1][3],
+		counters[0][4], counters[1][4], faulted[0], faulted[1],
 		atomic64_read(&dev->live_dma_requests), READ_ONCE(dev->async_jobs),
 		READ_ONCE(dev->async_reserved_bytes));
 }

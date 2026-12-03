@@ -26,9 +26,9 @@ static int lock_index(struct fpgagpu_profile *p, void *lock)
 {
 	unsigned int i;
 
-	for (i = 0; i < FPGAGPU_PROFILE_LOCKS; ++i)
+	for (i = 0; i < ARRAY_SIZE(p->addresses); ++i)
 		if (p->addresses[i] == lock)
-			return i;
+			return i < 2 ? i : 2 + ((i - 2) / FPGAGPU_DMA_MAX_ENGINES) * 2 + (i - 2) % 2;
 	return -1;
 }
 
