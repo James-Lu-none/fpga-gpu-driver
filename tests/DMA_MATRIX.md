@@ -202,3 +202,34 @@ lifetime high-water mark through measurement end, including setup and warmup;
 summing those maxima is not a simultaneous system peak. Snapshots do not claim
 to capture transient RSS peaks inside the measured interval. VRAM exercised bytes
 are reused benchmark address regions, not an FPGA allocator or DDR utilization.
+
+## Multiple XDMA channels
+
+Probe discovers each MM channel's PG195 identifier; the PCI device ID is not a
+channel-count encoding. Both 10ee:7021 and 10ee:7022 are supported. The new image
+has two channels per direction. Software indices stay interleaved as H2C0, C2H0,
+H2C1, C2H1; hardware IRQ bits are packed H2C0, H2C1, C2H0, C2H1. Consequently,
+C2H0 uses bit 2 on the new image, even when software is limited to channel 0.
+
+Each independent open gets round-robin channel affinity per direction. All its
+async requests in that direction remain on one FIFO, preserving submission order;
+other contexts can use another physical engine. A single context does not stripe
+requests across same-direction engines. Sync calls use the same affinity and
+channel mutex as async workers. H2C/C2H dependencies still require explicit WAIT.
+
+Every physical engine owns its mutex, IRQ cookie, FIFO, worker, fault state and
+stop/drain lifecycle. All engines and firmware still share one MSI vector.
+`dma_channel_limit=1` or `2` is a read-only module parameter, selected at module
+load, for same-image comparisons. It limits usable channels without changing the
+discovered hardware count or IRQ mapping; both configurations stop all present
+channels at probe/removal. Memory quotas remain per context/device, not per engine.
+
+`dma_stats`, `locks.csv` and stage histograms aggregate by direction for compatibility.
+`dma_channels` and the additional `channels.csv` expose each physical channel's
+IRQ/completion/error deltas and PMON data. Direction RUN duty is normalized by
+all physical channels in that direction: cycles / (clock * window * channels).
+An unused channel remains idle, including in the one-channel limit control.
+Per-channel duty is available separately in `channels.csv`. The physical engine
+smoke test checks DMA and IRQ activity on every usable channel and no activity on
+software-disabled ones. Do not infer parallel-engine gains by comparing old Gen2
+x1 and new Gen2 x2 runs; use the same image/link and vary the software limit.

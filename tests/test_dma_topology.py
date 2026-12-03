@@ -19,6 +19,8 @@ class TopologyTests(unittest.TestCase):
                          'timeouts=0 errors=0 drains=0 active=0 faulted=0 cycles=0 beats=0 n=0 invalid=0')
         text = '\n'.join(lines)
         self.assertEqual(len(parse_channels(text)['channels']), 4)
+        limited = text.replace('h2c_usable=2 c2h_usable=2', 'h2c_usable=1 c2h_usable=1')
+        self.assertEqual(parse_channels(limited)['channels']['c2h0']['irq_bit'], 2)
         for invalid in (text.replace('index=1 irq_bit=2', 'index=1 irq_bit=1'),
                         text.replace('active=0', 'active=1'), '\n'.join(lines[:-1])):
             with self.assertRaises(ValueError):

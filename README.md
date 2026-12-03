@@ -258,3 +258,8 @@ user@testbench:~/workspace/fpga-gpu-driver$ sudo lspci -vvv -nn -s 00:01.0
         Kernel driver in use: pcieport
 
 ```
+
+XDMA can expose one or two channels per direction. The driver detects register
+identifiers, preserves per-context FIFO affinity and reports individual engine
+activity through `dma_channels`. See [DMA matrix and memory metrics](tests/DMA_MATRIX.md)
+for the `dma_channel_limit=1/2` control and utilization definitions.
