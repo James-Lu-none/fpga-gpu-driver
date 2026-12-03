@@ -9,7 +9,7 @@ import signal
 import subprocess
 import time
 
-from dma_profile import FEATURES, STAGES, SYSFS, cpu_delta, cpu_snapshot, parse_profile
+from dma_profile import FEATURES, STAGES, SYSFS, cpu_delta, cpu_snapshot, parse_profile, parse_channels
 
 
 class NativeRun:
@@ -121,6 +121,8 @@ def run_cell(config, directory, executable, timeout=180):
                 feature_control.write_text(str(features) + '\n')
             control.write_text('1\n')
             profiling = True
+        channel_path = SYSFS / 'dma_channels'
+        before_channels = parse_channels(channel_path.read_text()) if not legacy and channel_path.exists() else None
         before_dma, before_cpu = dma_stats(), cpu_snapshot()
         start = time.monotonic_ns()
         native.send('G')
@@ -131,6 +133,7 @@ def run_cell(config, directory, executable, timeout=180):
             stop_when_idle(control)
             profiling = False
         after_dma = dma_stats()
+        after_channels = parse_channels(channel_path.read_text()) if before_channels else None
         profile = None
         if config['profiled']:
             raw = (SYSFS / 'dma_profile').read_text()
@@ -167,7 +170,15 @@ def run_cell(config, directory, executable, timeout=180):
                     for stage in ('ioctl_wait', 'completion_wait', *STAGES):
                         if profile['metrics'][stage + '_' + name]['n'] != count:
                             raise ValueError(f'Wrong stage count: {stage}/{name}')
-        result.update(config=config, cpu=cpu_delta(before_cpu, after_cpu), kernel=profile,
+        if after_channels:
+            for name, count in zip(('h2c', 'c2h'), expected):
+                physical = [key for key in after_channels['channels'] if key.startswith(name)]
+                done = sum(after_channels['channels'][key]['done'] - before_channels['channels'][key]['done'] for key in physical)
+                if done != count:
+                    raise ValueError('Physical channel completions do not match the workload')
+                if profile and features & 4 and sum(after_channels['channels'][key]['n'] for key in physical) != count:
+                    raise ValueError('Physical PMON counts do not match direction totals')
+        result.update(channels_before=before_channels, channels_after=after_channels, config=config, cpu=cpu_delta(before_cpu, after_cpu), kernel=profile,
                       cpu_window_ns=end - start, stats_before=before_dma, stats_after=after_dma)
         (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         return result

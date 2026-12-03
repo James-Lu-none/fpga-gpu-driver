@@ -20,7 +20,7 @@ def report(directory, records):
     metadata = json.loads((directory / 'metadata.json').read_text())
     accounting = metadata.get('kernel_accounting_config') or {}
     irq_accounting = accounting.get('CONFIG_IRQ_TIME_ACCOUNTING')
-    cells, workers, cpus, locks, stages, hardware = [], [], [], [], [], []
+    cells, workers, cpus, locks, stages, hardware, channels = [], [], [], [], [], [], []
     for result in records:
         c = result['config']
         identity = {key: c[key] for key in ('processes', 'bytes', 'mode', 'interface', 'depth', 'repeat', 'profiled')}
@@ -48,6 +48,18 @@ def report(directory, records):
         for name, cpu in result['cpu']['cpus'].items():
             cpus.append(dict(identity, cpu=name, ticks=cpu['ticks'], irq_time_accounting=irq_accounting,
                              decreased_fields=','.join(cpu['decreased_fields']), **cpu['percent']))
+        physical = result.get('channels_after')
+        if physical:
+            for name, sample in physical['channels'].items():
+                begin = result['channels_before']['channels'][name]
+                row = dict(identity, channel=name, direction=sample['direction'], index=sample['index'], irq_bit=sample['irq_bit'])
+                for key in ('irqs', 'done', 'timeouts', 'errors', 'drains'):
+                    row[key] = sample[key] - begin[key]
+                pmon = kernel and kernel.get('features', 7) & 4
+                for key in ('cycles', 'beats', 'n', 'invalid'):
+                    row[key] = sample[key] if pmon else None
+                row['run_active_ratio'] = sample['cycles'] / (physical['clock_hz'] * physical['window_ns'] / 1e9) if pmon else None
+                channels.append(row)
         if kernel:
             for name, sample in kernel['engines'].items():
                 hardware.append(dict(identity, engine=name, window_ns=kernel['window_ns'],
@@ -57,7 +69,7 @@ def report(directory, records):
             for name, sample in kernel['metrics'].items():
                 stages.append(dict(identity, metric=name, mean_ns=sample['ns'] / sample['n'] if sample['n'] else None, **sample))
     for name, rows in [('matrix', cells), ('workers', workers), ('cpu', cpus),
-                       ('locks', locks), ('kernel-stages', stages), ('hardware', hardware)]:
+                       ('locks', locks), ('kernel-stages', stages), ('hardware', hardware), ('channels', channels)]:
         write_csv(directory / f'{name}.csv', rows)
 
     tradeoffs(directory, records)

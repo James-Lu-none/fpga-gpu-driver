@@ -89,6 +89,8 @@ def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
     for name, engine in result['engines'].items():
         if engine['invalid'] or (engine['n'] and not engine['cycles']):
             raise ValueError(f'Invalid/unsupported hardware PMON: {name}')
+        if engine.get('channels', 1) not in (1, 2):
+            raise ValueError('Invalid PMON channel capacity')
         ratio = engine['cycles'] / (clock * window * engine.get('channels', 1)) if features & 4 else None
         if ratio is None:
             if any(engine[key] for key in ('cycles', 'beats', 'n', 'invalid')):
@@ -107,6 +109,36 @@ def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
         raise ValueError('Stage counters present while disabled')
     if not features & 2 and any(s['n'] for s in result['locks'].values()):
         raise ValueError('Lock counters present while disabled')
+    return result
+
+
+def parse_channels(text):
+    result = {'channels': {}}
+    for line in text.splitlines():
+        fields = dict(token.split('=', 1) for token in line.split())
+        if 'channel' in fields:
+            name = fields.pop('channel')
+            if name in result['channels']:
+                raise ValueError('Duplicate physical channel')
+            result['channels'][name] = {key: int(value) for key, value in fields.items()}
+        else:
+            result.update({key: int(value) for key, value in fields.items()})
+    expected = set()
+    for direction, name in enumerate(('h2c', 'c2h')):
+        count = result[name + '_channels']
+        if count not in (1, 2) or not 1 <= result[name + '_usable'] <= count:
+            raise ValueError('Unsupported hardware channel count/limit')
+        for channel in range(count):
+            key = name + str(channel)
+            expected.add(key)
+            row = result['channels'].get(key, {})
+            if (row.get('direction') != direction or row.get('index') != 2 * channel + direction or
+                    row.get('irq_bit') != channel + (result['h2c_channels'] if direction else 0)):
+                raise ValueError('Invalid physical channel/IRQ mapping')
+            if any(value < 0 for value in row.values()) or row.get('faulted') or row.get('active'):
+                raise ValueError('Channel remains active/faulted or counters reset')
+    if set(result['channels']) != expected:
+        raise ValueError('Incomplete physical channel snapshot')
     return result
 
 
