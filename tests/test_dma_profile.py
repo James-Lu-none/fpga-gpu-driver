@@ -39,6 +39,12 @@ def main():
                 command = ['./benchmark_dma_process', '--processes', '2', '--bytes', '4096',
                            '--total-bytes', '1048576', '--mode', 'duplex', '--async', '--depth', '8']
             subprocess.run(command, check=True, timeout=90)
+            if mode == 'all':
+                # Async workers serialize their own engine and need not contend.
+                # Oversubscribe physical engines with synchronous callers instead.
+                subprocess.run(['./benchmark_dma_process', '--processes', '8', '--bytes', '8388608',
+                                '--total-bytes', '67108864', '--mode', 'h2c'],
+                               check=True, timeout=90)
             stop_when_idle(control)
             enabled = False
             profile = parse_profile((SYSFS / 'dma_profile').read_text(), previous is not None,
