@@ -272,3 +272,17 @@ are preserved in results.jsonl. Missing sysfs interfaces remain unavailable.
 These observations perturb timing and must not be combined with bare performance.
 No governor or frequency limits are changed by the harness; policy settings are
 recorded in metadata. CPU accounting is not energy measurement.
+
+## CPU attribution diagnostic
+
+The native benchmark records per-caller `/proc/self/schedstat` runtime and exact
+CLOCK_MONOTONIC workload bounds alongside rusage. The separate
+`run_dma_sched.py` pairs untraced and scheduler-traced cells without enabling the
+KMD profiler. An isolated tracefs instance records sched_switch, actual
+channel_work workqueue callback boundaries, hard IRQ and softirq entry/exit.
+The parser charges scheduled intervals to callers or DMA callbacks, subtracts
+observed IRQ handler intervals, and adds the exclusive device IRQ handler once.
+Trace buffers, loss statistics and raw compressed traces are preserved. Trace
+results are estimates: entry/exit, NMI, clock precision and tracing overhead are
+not fully resolved; schedstat and rusage use different accounting boundaries.
+The worker callback is identified by function, not the shared kworker name.

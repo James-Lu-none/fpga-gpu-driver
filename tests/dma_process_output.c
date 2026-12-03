@@ -60,6 +60,10 @@ void process_output(const struct process_options *o, struct process_result *resu
                r->end_ns >= r->last_submit_ns ? r->end_ns - r->last_submit_ns : 0,
                r->end_ns - r->start_ns, r->p50_ns, r->p95_ns, r->voluntary, r->involuntary,
                r->user_us, r->system_us, r->eagain, r->admission_ns, r->error);
+        printf(",\"start_ns\":%" PRIu64 ",\"end_ns\":%" PRIu64
+               ",\"sched_runtime_available\":%s,\"sched_runtime_ns\":%" PRIu64,
+               r->start_ns, r->end_ns,
+               r->sched_runtime_available ? "true" : "false", r->sched_runtime_ns);
         printf(",\"buffer_bytes\":%" PRIu64 ",\"scratch_bytes\":%" PRIu64
                ",\"latency_bytes\":%" PRIu64 ",\"maxrss_bytes\":%" PRIu64
                ",\"resident_available\":%s,\"rss_ready_bytes\":%" PRIu64

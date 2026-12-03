@@ -38,6 +38,18 @@ static uint64_t timeval_us(struct timeval value)
     return (uint64_t)value.tv_sec * 1000000 + value.tv_usec;
 }
 
+/* First /proc/self/schedstat field: scheduler execution runtime, in ns. */
+static bool sched_runtime(uint64_t *value)
+{
+    FILE *f = fopen("/proc/self/schedstat", "r");
+    unsigned long long ns;
+    if (!f) return false;
+    bool ok = fscanf(f, "%llu", &ns) == 1;
+    fclose(f);
+    if (ok) *value = ns;
+    return ok;
+}
+
 static int prepare(struct process_state *s, unsigned worker)
 {
     const struct process_options *o = s->options;
@@ -109,6 +121,7 @@ int process_worker(const struct process_options *options, unsigned index, int so
     struct process_state s = {.options = options, .fd = -1,
                               .address = (uint64_t)index * 2 * options->bytes};
     struct rusage before, after;
+    uint64_t runtime_before = 0, runtime_after = 0;
     char command = 'R';
     s.result.pid = (unsigned)getpid();
     int ret = prepare(&s, index);
@@ -124,11 +137,16 @@ int process_worker(const struct process_options *options, unsigned index, int so
         ret = -EPIPE;
         goto out;
     }
+    s.result.sched_runtime_available = sched_runtime(&runtime_before);
     getrusage(RUSAGE_SELF, &before);
     s.result.start_ns = process_now_ns();
     s.result.error = process_run_loop(&s);
     s.result.end_ns = process_now_ns();
     getrusage(RUSAGE_SELF, &after);
+    s.result.sched_runtime_available &= sched_runtime(&runtime_after);
+    s.result.sched_runtime_available &= runtime_after >= runtime_before;
+    if (s.result.sched_runtime_available)
+        s.result.sched_runtime_ns = runtime_after - runtime_before;
     s.result.maxrss_bytes = (uint64_t)after.ru_maxrss * 1024;
     s.result.user_us = timeval_us(after.ru_utime) - timeval_us(before.ru_utime);
     s.result.system_us = timeval_us(after.ru_stime) - timeval_us(before.ru_stime);

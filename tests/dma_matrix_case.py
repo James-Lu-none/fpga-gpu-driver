@@ -11,6 +11,7 @@ import time
 
 from dma_profile import FEATURES, STAGES, SYSFS, cpu_delta, cpu_snapshot, parse_profile, parse_channels
 from dma_diagnostics import DiagnosticSeries, idle_snapshot
+from dma_sched_profile import SchedCapture, attribute
 
 
 class NativeRun:
@@ -123,6 +124,7 @@ def run_cell(config, directory, executable, timeout=180):
     schedstats = Path('/proc/sys/kernel/sched_schedstats')
     previous = schedstats.read_text().strip() if schedstats.exists() else None
     profiling = False
+    trace = None
     feature_control = SYSFS / 'dma_profile_features'
     previous_features = feature_control.read_text() if not legacy and feature_control.exists() else None
     features = FEATURES[config.get('profile_mode', 'all')] if config['profiled'] else 0
@@ -141,12 +143,19 @@ def run_cell(config, directory, executable, timeout=180):
         idle_before = idle_snapshot() if series else None
         if series:
             series.sample()
+        if config.get('sched_trace'):
+            if config['profiled'] or legacy:
+                raise ValueError('Scheduler trace must be independent of KMD profiling')
+            trace = SchedCapture(directory)
+            trace.start()
         before_dma, before_cpu = dma_stats(), cpu_snapshot()
         start = time.monotonic_ns()
         native.send('G')
         native.receive('done', timeout, sampler=series.sample if series else None)
         end = time.monotonic_ns()
         after_cpu = cpu_snapshot()
+        if trace:
+            trace.stop()
         if series:
             series.sample()
         idle_after = idle_snapshot() if series else None
@@ -206,6 +215,14 @@ def run_cell(config, directory, executable, timeout=180):
         if series:
             result['diagnostic_series'] = dict(samples=series.samples, start_ns=start, end_ns=end,
                                                idle_before=idle_before, idle_after=idle_after)
+        if trace:
+            trace.save()
+            result['sched_attribution'] = attribute(trace.raw_path, result['workers'],
+                                                    start, end, trace.irq)
+            if config['interface'] == 'async' and not result['sched_attribution']['worker_callbacks']:
+                raise ValueError('No DMA worker callbacks in async trace')
+            if config['interface'] == 'sync' and result['sched_attribution']['worker_callbacks']:
+                raise ValueError('Unexpected DMA worker callbacks in synchronous trace')
         (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         return result
     finally:
@@ -214,6 +231,8 @@ def run_cell(config, directory, executable, timeout=180):
             if control is not None:
                 stop_when_idle(control)
         finally:
+            if trace:
+                trace.close()
             if previous is not None and config['profiled']:
                 schedstats.write_text(previous + '\n')
             if previous_features is not None and config['profiled']:
