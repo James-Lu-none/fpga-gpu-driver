@@ -17,14 +17,14 @@ def main():
     previous = schedstats.read_text().strip() if schedstats.exists() else None
     enabled = False
     try:
-        for mode in ('all', 'stages', 'locks', 'pmon', 'memory'):
+        for mode in ('all', 'pmon', 'memory'):
             if previous is not None:
                 schedstats.write_text('1\n' if FEATURES[mode] & 2 else previous + '\n')
             feature_control.write_text(str(FEATURES[mode]) + '\n')
             control.write_text('1\n')
             enabled = True
             try:
-                feature_control.write_text('1\n')
+                feature_control.write_text('4\n')
             except OSError as error:
                 if error.errno != errno.EBUSY:
                     raise
@@ -48,13 +48,11 @@ def main():
             stop_when_idle(control)
             enabled = False
             profile = parse_profile((SYSFS / 'dma_profile').read_text(), previous is not None,
-                                    (SYSFS / 'dma_profile_stages').read_text(),
+                                    None,
                                     (SYSFS / 'dma_memory').read_text())
             if mode == 'all':
                 if not all(profile['engines'][name]['n'] for name in ('h2c', 'c2h')):
                     raise ValueError('No hardware transfers were measured')
-                if not sum(profile['locks'][f'engine_{name}']['n'] for name in ('h2c', 'c2h')):
-                    raise ValueError('Concurrent DMA did not exercise engine-mutex tracing')
             if FEATURES[mode] & 8:
                 if not profile['memory']['resources']['descriptor_bytes']['peak']:
                     raise ValueError('No descriptor memory was measured')

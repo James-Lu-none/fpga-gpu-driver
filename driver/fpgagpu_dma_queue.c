@@ -13,7 +13,6 @@ struct fpgagpu_dma_job {
 	refcount_t refs;
 	u64 id;
 	u64 charged_bytes;
-	u64 queued_ns;
 	int status;
 	bool cancelled;
 	bool reaping;
@@ -69,7 +68,7 @@ static void channel_work(struct work_struct *work)
 	struct fpgagpu_dma_job *job;
 
 	for (;;) {
-		fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma) % 2);
+		spin_lock(&engine->pending_lock);
 		if (list_empty(&engine->pending_list)) {
 			spin_unlock(&engine->pending_lock);
 			return;
@@ -80,9 +79,6 @@ static void channel_work(struct work_struct *work)
 		if (job->memory_profiled)
 			fpgagpu_memory_change(dev, MEM_PENDING, -1);
 		spin_unlock(&engine->pending_lock);
-		if (job->queued_ns)
-			fpgagpu_profile_record(dev, PROFILE_QUEUE_WAIT + (engine - dev->dma) % 2,
-					      ktime_get_ns() - job->queued_ns);
 
 		/* No user virtual-address access here: SUBMIT already pinned/mapped it. */
 		down_read(&dev->io_sem);
@@ -167,7 +163,7 @@ void fpgagpu_dma_context_close(struct fpgagpu_context *ctx)
 }
 
 /* io_sem read side is held by the caller, through preparation and publication. */
-int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entered_ns)
+int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
 {
 	struct fpgagpu_dev *dev = ctx->dev;
 	struct fpgagpu_dma_submit input;
@@ -222,7 +218,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	mutex_unlock(&dev->dma_queue_lock);
 
 	/* Long-term pin rules exclude memory unsuitable for potentially queued DMA. */
-	ret = fpgagpu_dma_prepare(ctx, &input.transfer, true, entered_ns, &job->request);
+	ret = fpgagpu_dma_prepare(ctx, &input.transfer, true, &job->request);
 	if (ret)
 		goto out_uncharge;
 	mutex_lock(&dev->dma_queue_lock);
@@ -235,8 +231,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entere
 	}
 	list_add_tail(&job->context_node, &ctx->dma_requests);
 	refcount_inc(&job->refs); /* pending list/worker owns its own reference */
-	fpgagpu_spin_lock(dev, &engine->pending_lock, 6 + (engine - dev->dma) % 2);
-	job->queued_ns = fpgagpu_profile_now(dev);
+	spin_lock(&engine->pending_lock);
 	if (job->memory_profiled)
 		fpgagpu_memory_change(dev, MEM_PENDING, 1);
 	list_add_tail(&job->pending_node, &engine->pending_list);

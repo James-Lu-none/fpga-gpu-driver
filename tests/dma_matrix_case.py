@@ -168,9 +168,11 @@ def run_cell(config, directory, executable, timeout=180):
         if config['profiled']:
             raw = (SYSFS / 'dma_profile').read_text()
             (directory / 'kernel-profile.txt').write_text(raw)
-            stages = (SYSFS / 'dma_profile_stages').read_text()
+            stages_path = SYSFS / 'dma_profile_stages'
+            stages = stages_path.read_text() if stages_path.exists() else None
             memory = (SYSFS / 'dma_memory').read_text()
-            (directory / 'kernel-stages.txt').write_text(stages)
+            if stages is not None:
+                (directory / 'kernel-stages.txt').write_text(stages)
             (directory / 'kernel-memory.txt').write_text(memory)
             profile = parse_profile(raw, previous is not None and schedstats.read_text().strip() == '1', stages, memory)
         native.send('V')
@@ -194,7 +196,7 @@ def run_cell(config, directory, executable, timeout=180):
                 if features & 4 and profile['engines'][name]['n'] != count:
                     raise ValueError(f'Measured hardware count differs: {name}')
                 queue_count = count if features & 1 and config['interface'] == 'async' else 0
-                if profile['metrics']['queue_' + name]['n'] != queue_count:
+                if profile['metrics'] and profile['metrics']['queue_' + name]['n'] != queue_count:
                     raise ValueError(f'Wrong queue measurement count: {name}')
                 if features & 1:
                     for stage in ('ioctl_wait', 'completion_wait', *STAGES):

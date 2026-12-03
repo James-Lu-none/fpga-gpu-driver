@@ -204,10 +204,9 @@ extern struct class *g_fpgagpu_class;
 #define g_fpgagpu_class g_fpgagpu_class
 
 long fpgagpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
-int fpgagpu_dma_transfer(struct fpgagpu_context *ctx, const struct fpgagpu_dma_param *dma_param,
-                         u64 entered_ns);
+int fpgagpu_dma_transfer(struct fpgagpu_context *ctx, const struct fpgagpu_dma_param *dma_param);
 int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
-                       const struct fpgagpu_dma_param *param, bool longterm, u64 entered_ns,
+                       const struct fpgagpu_dma_param *param, bool longterm,
                        struct fpgagpu_dma_request **result);
 int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req);
 void fpgagpu_dma_release(struct fpgagpu_dma_request *req);
@@ -215,7 +214,7 @@ int fpgagpu_dma_queue_init(struct fpgagpu_dev *dev);
 void fpgagpu_dma_queue_shutdown(struct fpgagpu_dev *dev);
 void fpgagpu_dma_context_init(struct fpgagpu_context *ctx);
 void fpgagpu_dma_context_close(struct fpgagpu_context *ctx);
-int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg, u64 entered_ns);
+int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg);
 int fpgagpu_dma_wait(struct fpgagpu_context *ctx, void __user *arg);
 int fpgagpu_dma_init(struct fpgagpu_dev *dev);
 void fpgagpu_dma_shutdown(struct fpgagpu_dev *dev);

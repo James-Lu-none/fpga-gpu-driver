@@ -82,9 +82,7 @@ static u32 channel_irq_mask(struct fpgagpu_dev *dev, const struct fpgagpu_dma_co
  * same transfer at different layers. None of them is a queue of user requests.
  */
 struct fpgagpu_dma_request {
-	u64 entered_ns;
 	unsigned int engine_index;
-	u64 start_ns, notified_ns, wait_end_ns;
 	bool memory_profiled;
 	size_t page_vector_bytes;
 	size_t sg_entry_bytes;
@@ -119,7 +117,6 @@ static const struct fpgagpu_dma_config *select_channel(struct fpgagpu_context *c
 /* The engine must no longer be able to access this request. */
 static void request_release(struct fpgagpu_dma_request *req)
 {
-	u64 release_ns = req->entered_ns ? ktime_get_ns() : 0;
 	/* WARN_ON_ONCE logs a kernel warning once; refuse unsafe cleanup if active. */
 	if (WARN_ON_ONCE(req->active))
 		return;
@@ -156,9 +153,6 @@ static void request_release(struct fpgagpu_dma_request *req)
 	atomic64_dec(&req->owner->live_dma_requests);
 	if (req->memory_profiled)
 		fpgagpu_memory_change(req->owner, MEM_REQUEST, -(s64)sizeof(*req));
-	if (release_ns)
-		fpgagpu_profile_record(req->owner, PROFILE_RELEASE +
-			(req->direction == DMA_FROM_DEVICE), ktime_get_ns() - release_ns);
 	kfree(req);
 }
 
@@ -166,13 +160,12 @@ static void request_release(struct fpgagpu_dma_request *req)
 static int request_prepare(struct fpgagpu_dev *dev,
 			   const struct fpgagpu_dma_config *cfg,
 			   const struct fpgagpu_dma_param *param,
-			   bool longterm, u64 entered_ns,
+			   bool longterm,
 			   struct fpgagpu_dma_request **result)
 {
 	struct fpgagpu_dma_request *req;
 	unsigned int offset, nr_pages;
 	long pinned;
-	u64 stage_ns;
 	int ret;
 
 	/* Include the partial first page; DIV_ROUND_UP rounds the page count upward. */
@@ -186,7 +179,6 @@ static int request_prepare(struct fpgagpu_dev *dev,
 		return -ENOMEM;
 	req->owner = dev;
 	req->engine_index = cfg->index;
-	req->entered_ns = entered_ns;
 	req->memory_profiled = fpgagpu_profile_has(dev, FPGAGPU_PROFILE_MEMORY);
 	if (req->memory_profiled)
 		fpgagpu_memory_change(dev, MEM_REQUEST, sizeof(*req));
@@ -210,12 +202,9 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	 * memory remains available to DMA; the user virtual address is not a DMA address.
 	 * The API returns a page count (possibly partial), or a negative errno.
 	 */
-	stage_ns = entered_ns ? ktime_get_ns() : 0;
 	pinned = pin_user_pages_fast((unsigned long)param->host_vaddr & PAGE_MASK,
 				    nr_pages, cfg->gup_flags |
 				    (longterm ? FOLL_LONGTERM : 0), req->pages);
-	if (stage_ns)
-		fpgagpu_profile_record(dev, PROFILE_PIN + cfg->index % 2, ktime_get_ns() - stage_ns);
 	if (pinned < 0) {
 		ret = pinned;
 		goto out_release;
@@ -244,12 +233,9 @@ static int request_prepare(struct fpgagpu_dev *dev,
 	 * DMA API supplies device-visible addresses and cache/IOMMU handling.
 	 * Mapping can merge entries: nents is mapped segments, orig_nents is input SG.
 	 */
-	stage_ns = entered_ns ? ktime_get_ns() : 0;
 	ret = dma_map_sgtable(&req->pdev->dev, &req->sgt, req->direction, 0);
 	if (ret)
 		goto out_release;
-	if (stage_ns)
-		fpgagpu_profile_record(dev, PROFILE_MAP + cfg->index % 2, ktime_get_ns() - stage_ns);
 	req->mapped = true;
 	req->mapped_bytes = param->size;
 	if (req->memory_profiled)
@@ -257,11 +243,8 @@ static int request_prepare(struct fpgagpu_dev *dev,
 
 	req->desc_bytes = req->sgt.nents * sizeof(*req->descs);
 	/* Returns a CPU pointer and a separate DMA address for the same descriptor RAM. */
-	stage_ns = entered_ns ? ktime_get_ns() : 0;
 	req->descs = dma_alloc_coherent(&req->pdev->dev, req->desc_bytes,
 					&req->desc_dma, GFP_KERNEL);
-	if (stage_ns)
-		fpgagpu_profile_record(dev, PROFILE_DESC + cfg->index % 2, ktime_get_ns() - stage_ns);
 	if (!req->descs) {
 		ret = -ENOMEM;
 		goto out_release;
@@ -384,8 +367,7 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 		 * uses the same form so this IRQ cannot interrupt it while it owns the lock.
 		 * spin_unlock_irqrestore() restores the previous local IRQ state in flags.
 		 */
-		fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma) % 2);
+		spin_lock_irqsave(&engine->irq_lock, flags);
 		req = engine->active;
 		if (!req || !req->armed)
 			goto out_unlock;
@@ -406,8 +388,6 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 			 */
 			if (status == U32_MAX || (status & CH_ERRORS) ||
 			    !drop_completion(i % 2)) {
-				if (req->entered_ns)
-					req->notified_ns = ktime_get_ns();
 				complete(&req->finished);
 			}
 		}
@@ -456,7 +436,6 @@ static int request_run(struct fpgagpu_dev *dev,
 	void __iomem *base = dev->dma_base + cfg->base;
 	unsigned long flags;
 	u32 status, count = 0, irq_status = 0;
-	u64 wait_start, wait_end;
 	long waited;
 	int ret, stop_ret;
 
@@ -468,8 +447,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	if (status & CH_BUSY)
 		return -EBUSY;
 
-	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma) % 2);
+	spin_lock_irqsave(&engine->irq_lock, flags);
 	iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
 	/* Drop old latched events before publishing the new IRQ/request association. */
@@ -490,7 +468,6 @@ static int request_run(struct fpgagpu_dev *dev,
 	req->started = true;
 	if (fpgagpu_profile_has(dev, FPGAGPU_PROFILE_PMON))
 		fpgagpu_profile_pmon_start(base);
-	req->start_ns = req->entered_ns ? ktime_get_ns() : 0;
 	iowrite32(CH_BUSY | (dma_polling ? 0 : CH_EVENTS), base + CH_CTRL);
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 
@@ -498,27 +475,13 @@ static int request_run(struct fpgagpu_dev *dev,
 	 * Sleep, not a register polling loop. Return >0 on completion, 0 on timeout,
 	 * or <0 on signal. msecs_to_jiffies converts ms to kernel timer ticks.
 	 */
-	wait_start = req->entered_ns ? ktime_get_ns() : 0;
 	if (dma_polling)
 		waited = dma_poll_completion(base, req->sgt.nents, &irq_status, &count);
 	else
 		waited = wait_for_completion_interruptible_timeout(&req->finished,
 							msecs_to_jiffies(DMA_TIMEOUT_MS));
-	if (wait_start) {
-		wait_end = ktime_get_ns();
-		req->wait_end_ns = wait_end;
-		if (!dma_polling && waited > 0 && req->notified_ns) {
-			fpgagpu_profile_record(dev, PROFILE_START_IRQ + cfg->index % 2,
-					      req->notified_ns - req->start_ns);
-			fpgagpu_profile_record(dev, PROFILE_IRQ_RESUME + cfg->index % 2,
-					      wait_end - req->notified_ns);
-		}
-		fpgagpu_profile_record(dev, PROFILE_IRQ_WAIT + cfg->index % 2, wait_end - wait_start);
-		fpgagpu_profile_record(dev, PROFILE_ENTER_WAIT + cfg->index % 2, wait_end - req->entered_ns);
-	}
 	/* Retire the IRQ cookie before any resource can be released/reused. */
-	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma) % 2);
+	spin_lock_irqsave(&engine->irq_lock, flags);
 	req->armed = false;
 	iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
@@ -548,8 +511,7 @@ static int request_run(struct fpgagpu_dev *dev,
 		fpgagpu_profile_pmon_end(dev, cfg->index, base, !ret && !stop_ret);
 	/* An IRQ may still hold req even after masking: wait before detaching/freeing it. */
 	synchronize_irq(dev->irq);
-	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
-				       4 + (engine - dev->dma) % 2);
+	spin_lock_irqsave(&engine->irq_lock, flags);
 	engine->active = NULL;
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 	if (stop_ret) {
@@ -575,14 +537,13 @@ static int request_run(struct fpgagpu_dev *dev,
 
 /* Must run in the submitting process, where host_vaddr belongs to current->mm. */
 int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
-			const struct fpgagpu_dma_param *param, bool longterm, u64 entered_ns,
+			const struct fpgagpu_dma_param *param, bool longterm,
 			struct fpgagpu_dma_request **result)
 {
 	struct fpgagpu_dev *dev = ctx->dev;
 	const struct fpgagpu_dma_config *cfg;
 	struct fpgagpu_dma_request *req;
 	int ret;
-	u64 prepare_ns = entered_ns ? ktime_get_ns() : 0;
 
 	/* Subtraction-based bounds checks avoid wrapping address + size on overflow. */
 	if (!param->size || param->size > DMA_MAX_BYTES || !param->host_vaddr ||
@@ -593,71 +554,46 @@ int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
 	cfg = select_channel(ctx, param->direction);
 	if (!cfg)
 		return -EINVAL;
-	ret = request_prepare(dev, cfg, param, longterm, entered_ns, &req);
+	ret = request_prepare(dev, cfg, param, longterm, &req);
 	if (ret)
 		return ret;
 	build_descriptors(req, param->ddr3_addr);
-	if (prepare_ns)
-		fpgagpu_profile_record(dev, PROFILE_PREPARE + cfg->index % 2, ktime_get_ns() - prepare_ns);
 	*result = req;
 	return 0;
 }
 
 /* io_sem read side protects BARs; both synchronous callers and workers use this. */
 static int dma_engine_lock(struct fpgagpu_dev *dev,
-			   const struct fpgagpu_dma_config *cfg,
-			   u64 entered_ns, u64 *acquired)
+			   const struct fpgagpu_dma_config *cfg)
 {
-	struct fpgagpu_dma_engine *engine = &dev->dma[cfg->index];
-	u64 start = entered_ns ? ktime_get_ns() : 0;
-
-	*acquired = 0;
-	if (mutex_lock_interruptible(&engine->lock))
-		return -ERESTARTSYS;
-	if (start) {
-		*acquired = ktime_get_ns();
-		fpgagpu_profile_record(dev, PROFILE_ENGINE_ACQUIRE + cfg->index % 2,
-				      *acquired - start);
-	}
-	return 0;
+	return mutex_lock_interruptible(&dev->dma[cfg->index].lock) ? -ERESTARTSYS : 0;
 }
 
 static void dma_engine_unlock(struct fpgagpu_dev *dev,
-			      const struct fpgagpu_dma_config *cfg, u64 acquired)
+			      const struct fpgagpu_dma_config *cfg)
 {
-	u64 end = acquired ? ktime_get_ns() : 0;
-
 	mutex_unlock(&dev->dma[cfg->index].lock);
-	if (acquired)
-		fpgagpu_profile_record(dev, PROFILE_ENGINE_HOLD + cfg->index % 2,
-				      end - acquired);
 }
 
 static int dma_execute_locked(struct fpgagpu_dev *dev,
 			      struct fpgagpu_dma_request *req)
 {
 	const struct fpgagpu_dma_config *cfg = &dma_configs[req->engine_index];
-	int ret;
 
 	lockdep_assert_held(&dev->dma[cfg->index].lock);
-	ret = request_run(dev, cfg, req);
-	if (req->wait_end_ns)
-		fpgagpu_profile_record(dev, PROFILE_RETIRE + cfg->index % 2,
-				      ktime_get_ns() - req->wait_end_ns);
-	return ret;
+	return request_run(dev, cfg, req);
 }
 
 int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req)
 {
 	const struct fpgagpu_dma_config *cfg = &dma_configs[req->engine_index];
-	u64 acquired;
 	int ret;
 
-	ret = dma_engine_lock(dev, cfg, req->entered_ns, &acquired);
+	ret = dma_engine_lock(dev, cfg);
 	if (ret)
 		return ret;
 	ret = dma_execute_locked(dev, req);
-	dma_engine_unlock(dev, cfg, acquired);
+	dma_engine_unlock(dev, cfg);
 	return ret;
 }
 
@@ -670,16 +606,15 @@ void fpgagpu_dma_release(struct fpgagpu_dma_request *req)
 
 /* Existing ioctl stays synchronous; sharing helpers does not change its ABI. */
 int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
-			 const struct fpgagpu_dma_param *param, u64 entered_ns)
+			 const struct fpgagpu_dma_param *param)
 {
 	struct fpgagpu_dev *dev = ctx->dev;
 	const struct fpgagpu_dma_config *cfg;
 	struct fpgagpu_dma_request *req;
-	u64 acquired;
 	int ret;
 
 	if (!dma_coarse_locking) {
-		ret = fpgagpu_dma_prepare(ctx, param, false, entered_ns, &req);
+		ret = fpgagpu_dma_prepare(ctx, param, false, &req);
 		if (ret)
 			return ret;
 		ret = fpgagpu_dma_execute(dev, req);
@@ -691,16 +626,16 @@ int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
 	cfg = select_channel(ctx, param->direction);
 	if (!cfg)
 		return -EINVAL;
-	ret = dma_engine_lock(dev, cfg, entered_ns, &acquired);
+	ret = dma_engine_lock(dev, cfg);
 	if (ret)
 		return ret;
-	ret = fpgagpu_dma_prepare(ctx, param, false, entered_ns, &req);
+	ret = fpgagpu_dma_prepare(ctx, param, false, &req);
 	if (!ret) {
 		ret = dma_execute_locked(dev, req);
 		/* Active/quarantined requests must still retain their DMA resources. */
 		fpgagpu_dma_release(req);
 	}
-	dma_engine_unlock(dev, cfg, acquired);
+	dma_engine_unlock(dev, cfg);
 	return ret;
 }
 

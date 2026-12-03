@@ -81,7 +81,7 @@ static ssize_t dma_profile_control_store(struct device *device,
 }
 static DEVICE_ATTR_RW(dma_profile_control);
 
-/* Bit mask: stages=1, locks=2, PMON=4, memory=8; change only while idle. */
+/* Bit mask: PMON=4, memory=8; change only while idle. */
 static ssize_t dma_profile_features_show(struct device *device,
 		struct device_attribute *attr, char *buf)
 {
@@ -110,13 +110,6 @@ static ssize_t dma_memory_show(struct device *device,
 }
 static DEVICE_ATTR_RO(dma_memory);
 
-static ssize_t dma_profile_stages_show(struct device *device,
-		struct device_attribute *attr, char *buf)
-{
-	return fpgagpu_stages_show(container_of(device, struct fpgagpu_dev, chardev), buf);
-}
-static DEVICE_ATTR_RO(dma_profile_stages);
-
 static ssize_t dma_channels_show(struct device *device,
 		struct device_attribute *attr, char *buf)
 {
@@ -131,7 +124,6 @@ static struct attribute *fpgagpu_attrs[] = {
 	&dev_attr_dma_profile_control.attr,
 	&dev_attr_dma_profile_features.attr,
 	&dev_attr_dma_memory.attr,
-	&dev_attr_dma_profile_stages.attr,
 	NULL,
 };
 /* Builds fpgagpu_groups from fpgagpu_attrs for chardev.groups in probe. */
