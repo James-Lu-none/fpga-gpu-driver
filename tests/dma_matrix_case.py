@@ -225,6 +225,8 @@ def run_cell(config, directory, executable, timeout=180):
                 raise ValueError('No DMA worker callbacks in async trace')
             if config['interface'] == 'sync' and result['sched_attribution']['worker_callbacks']:
                 raise ValueError('Unexpected DMA worker callbacks in synchronous trace')
+            if config.get('trace_cmd_export'):
+                result['trace_cmd_export'] = trace.export_native()
         (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         return result
     finally:

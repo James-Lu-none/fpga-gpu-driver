@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import time
 
 EVENTS = ('sched/sched_switch', 'workqueue/workqueue_execute_start',
@@ -46,6 +47,7 @@ class SchedCapture:
         self.directory = directory
         self.raw_path = directory / 'sched-trace.txt.gz'
         self.irq = device_irq()
+        self.native_export = None
         self.instance = trace_root() / 'instances' / f'fpgagpu-cpu-{os.getpid()}'
         self.instance.mkdir()
         self.saved = False
@@ -110,6 +112,26 @@ class SchedCapture:
         losses = re.findall(r'^\s*(?:overrun|commit overrun|dropped events):\s*(\d+)',text,re.M)
         if not losses or any(int(n) for n in losses):
             raise ValueError('Trace lost events or missing per-CPU loss counters; inspect sched-trace-stats.txt')
+
+    def export_native(self):
+        # trace-cmd handles the kernel's binary ring-buffer format and produces
+        # trace.dat for KernelShark. Preserve the loss-checked ftrace text for
+        # the existing exclusive CPU attribution calculation.
+        self.save()
+        cmd = shutil.which('trace-cmd')
+        if not cmd:
+            self.native_export = dict(status='unavailable', reason='trace-cmd not installed')
+            return self.native_export
+        with (self.directory / 'trace-cmd.log').open('w') as log:
+            try:
+                subprocess.run([cmd, 'extract', '-B', self.instance.name,
+                                '-o', str(self.directory / 'trace.dat')],
+                               stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+            except (subprocess.SubprocessError, OSError) as error:
+                self.native_export = dict(status='failed', reason=str(error))
+            else:
+                self.native_export = dict(status='ok', file='trace.dat')
+        return self.native_export
 
     def close(self):
         try:

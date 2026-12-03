@@ -286,3 +286,27 @@ Trace buffers, loss statistics and raw compressed traces are preserved. Trace
 results are estimates: entry/exit, NMI, clock precision and tracing overhead are
 not fully resolved; schedstat and rusage use different accounting boundaries.
 The worker callback is identified by function, not the shared kworker name.
+
+## Native profiling workflow (schema 2)
+
+Current KMD exports only PMON and DMA-specific resource accounting. Feature masks
+are 4 (PMON), 8 (memory), 12 (both); historical lock/stage masks and the
+`dma_profile_stages` sysfs file are removed. Old artifacts remain readable by the
+historical parser. Use `sudo python3 run_dma_native.py --variant v2 --output /tmp/native-v2`
+with the corresponding module parameters. The runner first performs controlled
+bare and hardware-only passes, then independent native tool diagnostics:
+
+- `perf stat` (inherited caller events and a separate system-wide pass).
+- `perf lock contention -a -b` (requires a compatible perf/BPF build).
+- `bpftrace` kprobe/kretprobe histograms for attachable DMA functions.
+- `turbostat` (frequency, residency, and energy only when supported).
+- Native ftrace scheduler/workqueue/IRQ events; optional `trace-cmd extract` for
+  binary trace.dat / KernelShark. Retain the custom exclusive CPU attribution
+  arithmetic because it is scoped to actual DMA callbacks and caller windows.
+
+Native command wrappers include setup, warmup, and verification, unlike the
+controlled measurement window. Do not merge those measurements. Function
+histograms measure elapsed time, not CPU time, and nested functions overlap.
+Unavailable/failed native tools are reported with logs; no packages are
+installed or kernel policies changed. `--strict-tools` requires native tools
+when validating a fully provisioned DUT. No legacy stage/lock zeros are emitted.
