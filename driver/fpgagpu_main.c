@@ -420,6 +420,7 @@ static void fpgagpu_remove(struct pci_dev *pdev)
 
 static const struct pci_device_id fpgagpu_pci_id_table[] = {
 	{ PCI_DEVICE(0x10ee, 0x7021) },
+	{ PCI_DEVICE(0x10ee, 0x7022) },
 	{ }
 };
 /* Export supported PCI IDs so module loading tools can match this driver. */

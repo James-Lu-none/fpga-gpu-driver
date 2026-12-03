@@ -22,6 +22,7 @@
 #include <linux/rwsem.h>
 #include <linux/completion.h>
 #include "../uapi/fpgagpu_ioctl.h"
+#include "fpgagpu_dma_topology.h"
 
 #define FPGAGPU_VRAM_TOTAL_SIZE       (1024ULL * 1024ULL * 1024ULL) /* 1 GiB DDR3 */
 #define FPGAGPU_KERNEL_STAGING_OFFSET 0x00010000 /* BAR0 BRAM kernel staging (16 KiB) */
@@ -171,6 +172,8 @@ struct fpgagpu_dev {
     struct rw_semaphore io_sem;      /* readers: file operations; writer: remove */
     bool disconnected;
     struct fpgagpu_dma_engine dma[2]; /* H2C and C2H channel 0 */
+    unsigned int dma_hw_channels[2]; /* discovered, not inferred from PCI device ID */
+    u32 dma_irq_mask;
     atomic64_t live_dma_requests;
     /* Short metadata lock; never held across pinning, MMIO, waiting or usercopy. */
     struct mutex dma_queue_lock;

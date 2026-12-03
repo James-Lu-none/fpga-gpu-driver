@@ -15,7 +15,7 @@ irqreturn_t fpgagpu_irq_handler(int irq, void *dev_id)
 	/* All-ones MMIO is treated as inaccessible; IRQ_NONE means no event handled. */
 	if (channels == U32_MAX || users == U32_MAX)
 		return IRQ_NONE;
-	fpgagpu_dma_irq(dev, channels & GENMASK(1, 0));
+	fpgagpu_dma_irq(dev, channels & dev->dma_irq_mask);
 
 	/*
 	 * Firmware's pulse may have been acknowledged by XDMA before this read.

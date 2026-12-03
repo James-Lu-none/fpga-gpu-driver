@@ -53,6 +53,12 @@ static const struct fpgagpu_dma_config dma_configs[] = {
 	  .gup_flags = FOLL_WRITE },
 };
 
+/* IRQ packing depends on the number of H2C channels, not the software index. */
+static u32 channel_irq_mask(struct fpgagpu_dev *dev, const struct fpgagpu_dma_config *cfg)
+{
+	return BIT(fpgagpu_dma_irq_bit(cfg->index % 2, cfg->index / 2, dev->dma_hw_channels[0]));
+}
+
 /*
  * Every ioctl owns one request, including concurrent calls on the same fd.
  * pages -> sgt -> mapped DMA segments -> hardware descriptors describe the
@@ -355,10 +361,10 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 		u32 status, count;
 		bool terminal;
 
-		if (!(sources & BIT(i)))
+		if (!(sources & channel_irq_mask(dev, cfg)))
 			continue;
 		/* Mask only this source; the other channel and firmware remain enabled. */
-		iowrite32(BIT(i), dev->dma_base + IRQ_CH_EN_CLR);
+		iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
 		/*
 		 * Save/disable local IRQs, then lock against other CPUs. Process-side code
 		 * uses the same form so this IRQ cannot interrupt it while it owns the lock.
@@ -393,7 +399,7 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 		}
 		/* Terminal events stay masked until the process retires the request. */
 		if (!req->notified)
-			iowrite32(BIT(i), dev->dma_base + IRQ_CH_EN_SET);
+			iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_SET);
 out_unlock:
 		spin_unlock_irqrestore(&engine->irq_lock, flags);
 	}
@@ -422,7 +428,7 @@ static int request_run(struct fpgagpu_dev *dev,
 
 	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
 				       4 + (engine - dev->dma));
-	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_CLR);
+	iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
 	/* Drop old latched events before publishing the new IRQ/request association. */
 	ioread32(base + CH_STATUS_RC);
@@ -433,7 +439,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	iowrite32(upper_32_bits(req->desc_dma), base + CH_SG_HI);
 	iowrite32(0, base + CH_SG_ADJ);
 	iowrite32(CH_EVENTS, base + CH_IRQ_ENABLE);
-	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_SET);
+	iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_SET);
 	/* Coherent memory still needs ordering: descriptors must precede engine start. */
 	dma_wmb();
 	req->active = true;
@@ -467,7 +473,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	fpgagpu_spin_lock_irqsave(dev, &engine->irq_lock, flags,
 				       4 + (engine - dev->dma));
 	req->armed = false;
-	iowrite32(BIT(cfg->index), dev->dma_base + IRQ_CH_EN_CLR);
+	iowrite32(channel_irq_mask(dev, cfg), dev->dma_base + IRQ_CH_EN_CLR);
 	iowrite32(0, base + CH_IRQ_ENABLE);
 	irq_status = req->irq_status;
 	count = req->completed;
@@ -607,6 +613,27 @@ int fpgagpu_dma_init(struct fpgagpu_dev *dev)
 	int ret;
 
 	fpgagpu_irq_disable(dev);
+	for (i = 0; i < 2; ++i) {
+		unsigned int channel;
+
+		for (channel = 0; channel < FPGAGPU_DMA_MAX_PER_DIR; ++channel) {
+			struct fpgagpu_dma_config probe = { .base = i * 0x1000 + channel * 0x100 };
+			u32 id = ioread32(dev->dma_base + probe.base);
+
+			if (!fpgagpu_dma_identifier(id, i, channel))
+				break;
+			dev->dma_hw_channels[i]++;
+			iowrite32(0, dev->dma_base + probe.base + CH_IRQ_ENABLE);
+			ret = stop_channel(dev, &probe);
+			if (ret)
+				return ret;
+		}
+		if (!dev->dma_hw_channels[i])
+			return -ENODEV;
+	}
+	dev->dma_irq_mask = BIT(0) | BIT(dev->dma_hw_channels[0]);
+	dev_info(&dev->pci_dev->dev, "XDMA detected %u H2C, %u C2H channels\n",
+		dev->dma_hw_channels[0], dev->dma_hw_channels[1]);
 	for (i = 0; i < ARRAY_SIZE(dma_configs); i++) {
 		mutex_init(&dev->dma[i].lock);
 		spin_lock_init(&dev->dma[i].irq_lock);
