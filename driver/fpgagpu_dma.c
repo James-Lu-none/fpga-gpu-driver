@@ -44,6 +44,11 @@ static unsigned int dma_channel_limit = FPGAGPU_DMA_MAX_PER_DIR;
 module_param(dma_channel_limit, uint, 0444);
 MODULE_PARM_DESC(dma_channel_limit, "Usable channels per direction (1 or 2); hardware IRQ packing is still discovered");
 
+/* Experimental sync-only ablation; private request ownership stays identical. */
+static bool dma_coarse_locking;
+module_param(dma_coarse_locking, bool, 0444);
+MODULE_PARM_DESC(dma_coarse_locking, "Hold per-engine mutex across sync prepare/execute/release");
+
 struct fpgagpu_dma_config {
 	unsigned int index;
 	u32 base;
@@ -558,35 +563,60 @@ int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
 }
 
 /* io_sem read side protects BARs; both synchronous callers and workers use this. */
-int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req)
+static int dma_engine_lock(struct fpgagpu_dev *dev,
+			   const struct fpgagpu_dma_config *cfg,
+			   u64 entered_ns, u64 *acquired)
 {
-	const struct fpgagpu_dma_config *cfg =
-		&dma_configs[req->engine_index];
 	struct fpgagpu_dma_engine *engine = &dev->dma[cfg->index];
-	u64 lock_start = req->entered_ns ? ktime_get_ns() : 0, acquired = 0, hold_end;
+	u64 start = entered_ns ? ktime_get_ns() : 0;
+
+	*acquired = 0;
+	if (mutex_lock_interruptible(&engine->lock))
+		return -ERESTARTSYS;
+	if (start) {
+		*acquired = ktime_get_ns();
+		fpgagpu_profile_record(dev, PROFILE_ENGINE_ACQUIRE + cfg->index % 2,
+				      *acquired - start);
+	}
+	return 0;
+}
+
+static void dma_engine_unlock(struct fpgagpu_dev *dev,
+			      const struct fpgagpu_dma_config *cfg, u64 acquired)
+{
+	u64 end = acquired ? ktime_get_ns() : 0;
+
+	mutex_unlock(&dev->dma[cfg->index].lock);
+	if (acquired)
+		fpgagpu_profile_record(dev, PROFILE_ENGINE_HOLD + cfg->index % 2,
+				      end - acquired);
+}
+
+static int dma_execute_locked(struct fpgagpu_dev *dev,
+			      struct fpgagpu_dma_request *req)
+{
+	const struct fpgagpu_dma_config *cfg = &dma_configs[req->engine_index];
 	int ret;
 
-	/*
-	 * Same engine serializes; independent engines may execute concurrently.
-	 * Preparation and cleanup stay outside this mutex: each request owns them.
-	 * Direct callers sleep here; queued jobs reach this point after dequeue.
-	 */
-	if (mutex_lock_interruptible(&engine->lock)) {
-		/* Restart is safe here because this request has not started hardware yet. */
-		return -ERESTARTSYS;
-	}
-	if (lock_start) {
-		acquired = ktime_get_ns();
-		fpgagpu_profile_record(dev, PROFILE_ENGINE_ACQUIRE + cfg->index % 2, acquired - lock_start);
-	}
+	lockdep_assert_held(&dev->dma[cfg->index].lock);
 	ret = request_run(dev, cfg, req);
 	if (req->wait_end_ns)
-		fpgagpu_profile_record(dev, PROFILE_RETIRE + cfg->index % 2, ktime_get_ns() - req->wait_end_ns);
-	/* Timestamp before unlock: a newly runnable owner may preempt us there. */
-	hold_end = acquired ? ktime_get_ns() : 0;
-	mutex_unlock(&engine->lock);
-	if (acquired)
-		fpgagpu_profile_record(dev, PROFILE_ENGINE_HOLD + cfg->index % 2, hold_end - acquired);
+		fpgagpu_profile_record(dev, PROFILE_RETIRE + cfg->index % 2,
+				      ktime_get_ns() - req->wait_end_ns);
+	return ret;
+}
+
+int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req)
+{
+	const struct fpgagpu_dma_config *cfg = &dma_configs[req->engine_index];
+	u64 acquired;
+	int ret;
+
+	ret = dma_engine_lock(dev, cfg, req->entered_ns, &acquired);
+	if (ret)
+		return ret;
+	ret = dma_execute_locked(dev, req);
+	dma_engine_unlock(dev, cfg, acquired);
 	return ret;
 }
 
@@ -601,13 +631,35 @@ void fpgagpu_dma_release(struct fpgagpu_dma_request *req)
 int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
 			 const struct fpgagpu_dma_param *param, u64 entered_ns)
 {
+	struct fpgagpu_dev *dev = ctx->dev;
+	const struct fpgagpu_dma_config *cfg;
 	struct fpgagpu_dma_request *req;
-	int ret = fpgagpu_dma_prepare(ctx, param, false, entered_ns, &req);
+	u64 acquired;
+	int ret;
 
+	if (!dma_coarse_locking) {
+		ret = fpgagpu_dma_prepare(ctx, param, false, entered_ns, &req);
+		if (ret)
+			return ret;
+		ret = fpgagpu_dma_execute(dev, req);
+		fpgagpu_dma_release(req);
+		return ret;
+	}
+
+	/* Only the physical engine's lock is widened; other engines stay independent. */
+	cfg = select_channel(ctx, param->direction);
+	if (!cfg)
+		return -EINVAL;
+	ret = dma_engine_lock(dev, cfg, entered_ns, &acquired);
 	if (ret)
 		return ret;
-	ret = fpgagpu_dma_execute(ctx->dev, req);
-	fpgagpu_dma_release(req);
+	ret = fpgagpu_dma_prepare(ctx, param, false, entered_ns, &req);
+	if (!ret) {
+		ret = dma_execute_locked(dev, req);
+		/* Active/quarantined requests must still retain their DMA resources. */
+		fpgagpu_dma_release(req);
+	}
+	dma_engine_unlock(dev, cfg, acquired);
 	return ret;
 }
 

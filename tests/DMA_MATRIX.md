@@ -233,3 +233,16 @@ Per-channel duty is available separately in `channels.csv`. The physical engine
 smoke test checks DMA and IRQ activity on every usable channel and no activity on
 software-disabled ones. Do not infer parallel-engine gains by comparing old Gen2
 x1 and new Gen2 x2 runs; use the same image/link and vary the software limit.
+
+## Synchronous locking-scope ablation
+
+Load the same module and bitstream with `dma_channel_limit=2 dma_coarse_locking=0`
+(reduced scope) or `dma_channel_limit=2 dma_coarse_locking=1` (coarse scope).
+Both use private per-request resources, the same MSI completion and per-engine
+mutex; only the synchronous lock scope differs. Coarse mode holds the mutex
+from before preparation through resource release. Async workers are unchanged.
+Run the matrix with `--sync-only` (not `--legacy-sync`), which retains profiling
+and correctness checks. Metadata records the module parameters. Engine acquire
+and hold measure the actual mutex interval in both variants; retire still means
+stop/drain and IRQ synchronization, not resource release. Compare bare performance
+separately from instrumented diagnostics. Neither mode is a historical binary.

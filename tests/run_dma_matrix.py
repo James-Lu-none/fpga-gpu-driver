@@ -27,7 +27,7 @@ def integers(text):
 def build_cells(args):
     cells = []
     legacy = getattr(args, 'legacy_sync', False)
-    variants = [('sync', 1)] + ([] if legacy else [('async', depth) for depth in args.depths])
+    variants = [('sync', 1)] + ([] if legacy or getattr(args, 'sync_only', False) else [('async', depth) for depth in args.depths])
     modes = [] if legacy or getattr(args, 'bare_only', False) else getattr(args, 'profile_modes', ['all'])
     for size in args.sizes:
         processes = args.processes + (args.extra_processes if size <= args.extra_max_bytes else [])
@@ -68,6 +68,7 @@ def main():
     work.add_argument('--operations-per-process', type=int)
     parser.add_argument('--profile-modes', nargs='+', choices=list(FEATURES), default=['all'])
     parser.add_argument('--bare-only', action='store_true')
+    parser.add_argument('--sync-only', action='store_true', help='Run only sync calls with current profiling-capable KMD')
     parser.add_argument('--legacy-sync', action='store_true', help='Historical sync-only KMD without profiling/async stats')
     parser.add_argument('--repeats', type=int, default=1)
     parser.add_argument('--seed', type=int, default=0)
@@ -100,6 +101,9 @@ def main():
                     config={key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                     planned_cells=len(cells), cpu0_governor=None, completed_cells=0)
     cpuinfo = Path('/proc/cpuinfo').read_text()
+    for name in ('dma_coarse_locking', 'dma_channel_limit'):
+        parameter = Path('/sys/module/fpgagpu_driver/parameters') / name
+        metadata[name] = parameter.read_text().strip() if parameter.exists() else None
     metadata['hypervisor_cpu_flag'] = 'hypervisor' in cpuinfo
     metadata['kernel_accounting_config'] = None
     for config_path in (Path('/proc/config.gz'), Path('/boot/config-' + platform.release())):

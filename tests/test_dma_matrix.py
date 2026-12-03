@@ -35,6 +35,18 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_cells(args)
 
+    def test_sync_only_preserves_profiling(self):
+        args = argparse.Namespace(processes=[1, 4], extra_processes=[],
+            extra_max_bytes=4096, sizes=[256, 4096], depths=[1, 8, 64],
+            modes=['h2c', 'c2h'], repeats=3, total_bytes=32 * 1024 * 1024,
+            seed=0, sync_only=True, legacy_sync=False, bare_only=False,
+            profile_modes=['all'])
+        cells = build_cells(args)
+        self.assertEqual(len(cells), 48)
+        self.assertEqual({c['interface'] for c in cells}, {'sync'})
+        self.assertEqual({c['profile_mode'] for c in cells}, {'bare', 'all'})
+        self.assertFalse(any(c['legacy_sync'] for c in cells))
+
     def test_hardware_idle_comes_from_counter_cycles(self):
         p = parse_profile(profile_text(), True)
         self.assertAlmostEqual(p['engines']['h2c']['run_idle_ratio'], 0.9)
