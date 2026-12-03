@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
+import os
 import select
 from pathlib import Path
 import subprocess
@@ -25,8 +26,15 @@ def status():
 
 
 def write_rate(hz):
-    with (DEVICE / 'gpc_frequency_hz').open('w') as stream:
-        stream.write(str(hz) + '\n')
+    data = (str(hz) + '\n').encode()
+    # A buffered stream may retry a failed flush during close(), masking the
+    # first errno with the driver's intentional rejection of a second request.
+    fd = os.open(DEVICE / 'gpc_frequency_hz', os.O_WRONLY | os.O_CLOEXEC)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError(errno.EIO, 'Short frequency command write')
+    finally:
+        os.close(fd)
 
 
 def rejected(value, expected):
