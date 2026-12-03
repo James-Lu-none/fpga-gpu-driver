@@ -117,8 +117,16 @@ static ssize_t dma_profile_stages_show(struct device *device,
 }
 static DEVICE_ATTR_RO(dma_profile_stages);
 
+static ssize_t dma_channels_show(struct device *device,
+		struct device_attribute *attr, char *buf)
+{
+	return fpgagpu_channels_show(container_of(device, struct fpgagpu_dev, chardev), buf);
+}
+static DEVICE_ATTR_RO(dma_channels);
+
 static struct attribute *fpgagpu_attrs[] = {
 	&dev_attr_dma_stats.attr,
+	&dev_attr_dma_channels.attr,
 	&dev_attr_dma_profile.attr,
 	&dev_attr_dma_profile_control.attr,
 	&dev_attr_dma_profile_features.attr,

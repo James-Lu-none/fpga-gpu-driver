@@ -60,7 +60,12 @@ struct fpgagpu_lock_pending {
 	unsigned long voluntary, involuntary;
 };
 
+struct fpgagpu_channel_profile {
+	atomic64_t cycles, beats, count, invalid;
+};
+
 struct fpgagpu_profile {
+	struct fpgagpu_channel_profile channel[FPGAGPU_DMA_MAX_ENGINES];
 	struct fpgagpu_memory_counter memory[FPGAGPU_MEMORY_METRICS];
 	atomic64_t memory_invalid;
 	struct fpgagpu_histogram metric[FPGAGPU_PROFILE_METRICS];
@@ -82,6 +87,7 @@ int fpgagpu_profile_locks_start(struct fpgagpu_dev *dev);
 void fpgagpu_profile_locks_stop(struct fpgagpu_dev *dev);
 int fpgagpu_profile_features(struct fpgagpu_dev *dev, unsigned int features);
 int fpgagpu_profile_control(struct fpgagpu_dev *dev, bool start);
+ssize_t fpgagpu_channels_show(struct fpgagpu_dev *dev, char *buf);
 ssize_t fpgagpu_stages_show(struct fpgagpu_dev *dev, char *buf);
 ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf);
 void fpgagpu_profile_pmon_start(void __iomem *base);

@@ -69,6 +69,7 @@ void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
 			     void __iomem *base, bool success)
 {
 	struct fpgagpu_profile *p = dev->profile;
+	struct fpgagpu_channel_profile *physical = &p->channel[channel];
 	u32 cycles_hi, cycles_lo, data_hi, data_lo;
 	u64 cycles, beats;
 
@@ -79,13 +80,17 @@ void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
 	data_lo = ioread32(base + 0xcc);
 	cycles = ((u64)(cycles_hi & GENMASK(9, 0)) << 32) | cycles_lo;
 	beats = ((u64)(data_hi & GENMASK(9, 0)) << 32) | data_lo;
+	atomic64_inc(&physical->count);
 	channel %= 2;
 	atomic64_inc(&p->transfers[channel]);
 	if (!success || cycles_hi == U32_MAX || data_hi == U32_MAX ||
 	    (cycles_hi & BIT(16)) || (data_hi & BIT(16)) || !cycles || !beats) {
+		atomic64_inc(&physical->invalid);
 		atomic64_inc(&p->invalid[channel]);
 		return;
 	}
+	atomic64_add(cycles, &physical->cycles);
+	atomic64_add(beats, &physical->beats);
 	atomic64_add(cycles, &p->cycles[channel]);
 	atomic64_add(beats, &p->data_beats[channel]);
 }
@@ -238,6 +243,39 @@ ssize_t fpgagpu_stages_show(struct fpgagpu_dev *dev, char *buf)
 			stages[(i - 6) / 2], i % 2 ? "c2h" : "h2c", atomic64_read(&h->count),
 			atomic64_read(&h->total_ns), atomic64_read(&h->max_ns),
 			fpgagpu_histogram_percentile(h, 50), fpgagpu_histogram_percentile(h, 95));
+	}
+	up_read(&dev->io_sem);
+	return n;
+}
+
+/* Per-channel evidence complements the stable direction-aggregate ABI. */
+ssize_t fpgagpu_channels_show(struct fpgagpu_dev *dev, char *buf)
+{
+	struct fpgagpu_profile *p = dev->profile;
+	u64 window;
+	unsigned int i;
+	int n;
+
+	down_read(&dev->io_sem);
+	window = p->start_ns ? (p->end_ns ?: ktime_get_ns()) - p->start_ns : 0;
+	n = sysfs_emit(buf, "h2c_channels=%u c2h_channels=%u h2c_usable=%u c2h_usable=%u clock_hz=%lu window_ns=%llu\n",
+		dev->dma_hw_channels[0], dev->dma_hw_channels[1], dev->dma_usable_channels[0],
+		dev->dma_usable_channels[1], profile_clock_hz, window);
+	for (i = 0; i < ARRAY_SIZE(dev->dma); ++i) {
+		struct fpgagpu_dma_engine *engine = &dev->dma[i];
+		struct fpgagpu_channel_profile *c = &p->channel[i];
+
+		if (!engine->present)
+			continue;
+		n += sysfs_emit_at(buf, n,
+			"channel=%s%u direction=%u index=%u irq_bit=%u irqs=%lld done=%lld timeouts=%lld errors=%lld drains=%lld faulted=%u active=%u cycles=%lld beats=%lld n=%lld invalid=%lld\n",
+			i % 2 ? "c2h" : "h2c", i / 2, i % 2, i,
+			fpgagpu_dma_irq_bit(i % 2, i / 2, dev->dma_hw_channels[0]),
+			atomic64_read(&engine->irqs), atomic64_read(&engine->done),
+			atomic64_read(&engine->timeouts), atomic64_read(&engine->errors),
+			atomic64_read(&engine->drain_failures), READ_ONCE(engine->faulted),
+			READ_ONCE(engine->active) != NULL, atomic64_read(&c->cycles),
+			atomic64_read(&c->beats), atomic64_read(&c->count), atomic64_read(&c->invalid));
 	}
 	up_read(&dev->io_sem);
 	return n;
