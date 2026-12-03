@@ -112,9 +112,21 @@ def command_run(directory,name,argv,c):
     if rc:
         return dict(status='failed',exit_code=rc,tool=name)
     result=validate_native_result((directory/'stdout.log').read_text(),c)
+    expected=(c['total_bytes']//c['bytes'] + c['processes']*c['warmup'], c['processes'])
+    if counts!=expected:
+        raise ValueError(f'Wrong whole-command DMA completion counts: {counts} != {expected}')
     (directory/'workload.json').write_text(json.dumps(result,indent=2)+'\n')
-    return dict(status='ok',tool=name,scope='whole command; includes setup/warmup/validation',
+    status=dict(status='ok',tool=name,scope='whole command; includes setup/warmup/validation',
                 workload_mib_s=result['aggregate_mib_s'])
+    if name in ('perf-caller','perf-system'):
+        csv=(directory/'perf-stat.csv').read_text()
+        if '<not supported>' in csv or '<not counted>' in csv:
+            status.update(status='partial',reason='Some perf events are unsupported or not counted')
+    if name=='bpftrace-functions':
+        hist=(directory/'histograms.txt').read_text()
+        if '_elapsed_ns:' not in hist:
+            status.update(status='partial',reason='No function histogram was emitted')
+    return status
 
 
 def run_tools(root,c,executable,tools):
