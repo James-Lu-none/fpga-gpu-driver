@@ -246,3 +246,16 @@ and correctness checks. Metadata records the module parameters. Engine acquire
 and hold measure the actual mutex interval in both variants; retire still means
 stop/drain and IRQ synchronization, not resource release. Compare bare performance
 separately from instrumented diagnostics. Neither mode is a historical binary.
+
+## Polling versus IRQ completion ablation
+
+Use the same current driver with `dma_coarse_locking=1 dma_channel_limit=2`
+for both arms. `dma_polling=1` disables only DMA channel IRQ delivery and
+busy-polls non-clearing channel status plus descriptor completion count, with a
+5-second monotonic timeout and signal handling. Firmware user MSI remains
+available. `dma_polling=0` uses the existing completion wait. Both retain
+stop/drain, IRQ synchronization, quarantine and private resource ownership.
+Use `--sync-only`; polling is a diagnostic baseline, not the old unsafe binary.
+Polling must complete every transfer with zero DMA IRQs; start_irq and irq_resume
+have no samples, while completion_wait measures polling elapsed time. Compare
+caller CPU time per operation or byte and wall time, not CPU percentages alone.

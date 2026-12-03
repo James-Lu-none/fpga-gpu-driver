@@ -92,6 +92,12 @@ def main():
         return
     if not args.legacy_sync and not (SYSFS / 'dma_profile_control').exists():
         parser.error('Load the profiling-capable KMD before running the matrix')
+    polling_param = Path('/sys/module/fpgagpu_driver/parameters/dma_polling')
+    polling = polling_param.exists() and polling_param.read_text().strip() == 'Y'
+    if polling and (not args.sync_only or args.legacy_sync):
+        parser.error('Polling ablation requires --sync-only on the current KMD')
+    for cell in cells:
+        cell['polling'] = polling
     if args.output.exists() and any(args.output.iterdir()):
         parser.error('Output directory must be empty; preserve earlier measurements')
     args.output.mkdir(parents=True, exist_ok=True)
@@ -101,7 +107,7 @@ def main():
                     config={key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                     planned_cells=len(cells), cpu0_governor=None, completed_cells=0)
     cpuinfo = Path('/proc/cpuinfo').read_text()
-    for name in ('dma_coarse_locking', 'dma_channel_limit'):
+    for name in ('dma_coarse_locking', 'dma_channel_limit', 'dma_polling'):
         parameter = Path('/sys/module/fpgagpu_driver/parameters') / name
         metadata[name] = parameter.read_text().strip() if parameter.exists() else None
     metadata['hypervisor_cpu_flag'] = 'hypervisor' in cpuinfo

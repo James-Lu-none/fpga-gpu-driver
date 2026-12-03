@@ -75,7 +75,7 @@ def stop_when_idle(control):
             time.sleep(0.05)  # Error cleanup waits for file-release DMA retirement.
 
 
-def check_stats(before, after, expected, legacy=False):
+def check_stats(before, after, expected, legacy=False, polling=False):
     if legacy and 'async_jobs' in before:
         raise ValueError('Historical sync-only KMD expected, found async accounting')
     for name in (('live_requests',) if legacy else ('live_requests', 'async_jobs', 'async_bytes')):
@@ -84,7 +84,11 @@ def check_stats(before, after, expected, legacy=False):
     for channel, operations in zip(('h2c', 'c2h'), expected):
         if after[f'{channel}_done'] - before[f'{channel}_done'] != operations:
             raise ValueError(f'Wrong completed transfer count: {channel}')
-        if after[f'{channel}_irqs'] - before[f'{channel}_irqs'] < operations:
+        irqs = after[f'{channel}_irqs'] - before[f'{channel}_irqs']
+        if polling:
+            if irqs != 0:
+                raise ValueError(f'Unexpected DMA interrupts in polling mode: {channel}')
+        elif irqs < operations:
             raise ValueError(f'Missing DMA interrupts: {channel}')
         for field in ('timeouts', 'errors', 'drain_failures', 'faulted'):
             if after[f'{channel}_{field}'] != before[f'{channel}_{field}']:
@@ -158,7 +162,7 @@ def run_cell(config, directory, executable, timeout=180):
         operations = config['total_bytes'] // config['bytes']
         expected = (operations, 0) if config['mode'] == 'h2c' else (
             (0, operations) if config['mode'] == 'c2h' else (operations // 2, operations // 2))
-        check_stats(before_dma, after_dma, expected, legacy)
+        check_stats(before_dma, after_dma, expected, legacy, config.get('polling', False))
         if profile:
             for name, count in zip(('h2c', 'c2h'), expected):
                 if features & 4 and profile['engines'][name]['n'] != count:
@@ -168,7 +172,9 @@ def run_cell(config, directory, executable, timeout=180):
                     raise ValueError(f'Wrong queue measurement count: {name}')
                 if features & 1:
                     for stage in ('ioctl_wait', 'completion_wait', *STAGES):
-                        if profile['metrics'][stage + '_' + name]['n'] != count:
+                        # No IRQ notification/resume event exists in polling mode.
+                        stage_count = 0 if config.get('polling', False) and stage in ('start_irq', 'irq_resume') else count
+                        if profile['metrics'][stage + '_' + name]['n'] != stage_count:
                             raise ValueError(f'Wrong stage count: {stage}/{name}')
         if after_channels:
             for name, count in zip(('h2c', 'c2h'), expected):
