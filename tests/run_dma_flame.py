@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU-sampled flame graphs for DMA workloads (not off-CPU latency graphs)."""
+"""CPU-sampled and blocked-duration flame graphs for DMA workloads."""
 import argparse
 from collections import Counter
 from html import escape
@@ -116,16 +116,16 @@ def render(path, counts, title, unit="samples"):
 OFFCPU = r"""
 kprobe:fpgagpu_dma_transfer,kprobe:fpgagpu_dma_submit,kprobe:fpgagpu_dma_wait
 {
-    @role[tid] = 1;
+    @role[(uint64)tid] = 1;
 }
 kretprobe:fpgagpu_dma_transfer,kretprobe:fpgagpu_dma_submit,kretprobe:fpgagpu_dma_wait
 {
-    delete(@role[tid]);
+    delete(@role[(uint64)tid]);
 }
 WORKER_PROBES
 tracepoint:sched:sched_switch
 {
-    $next = args->next_pid;
+    $next = (uint64)args->next_pid;
     if (@start[$next]) {
         $delta = nsecs - @start[$next];
         if (@role[$next] == 1) {
@@ -138,7 +138,7 @@ tracepoint:sched:sched_switch
         delete(@start[$next]);
         delete(@stack[$next]);
     }
-    $prev = args->prev_pid;
+    $prev = (uint64)args->prev_pid;
     // TASK_INTERRUPTIBLE or TASK_UNINTERRUPTIBLE. Exclude runnable/preemption.
     if (@role[$prev] && (args->prev_state & 3)) {
         @start[$prev] = nsecs;
@@ -152,8 +152,8 @@ END {
 }
 """
 WORKER_PROBES = r"""
-kprobe:channel_work { @role[tid] = 2; }
-kretprobe:channel_work { delete(@role[tid]); }
+kprobe:channel_work { @role[(uint64)tid] = 2; }
+kretprobe:channel_work { delete(@role[(uint64)tid]); }
 """
 
 
@@ -163,7 +163,62 @@ def fold_offcpu(lines):
     role, stack = None, []
     for line in lines:
         line = line.strip()
-        start = re.match(r'^@(caller|worker)_ns\[(.*)
+        start = re.match(r'^@(caller|worker)_ns\[(.*)$', line)
+        if start:
+            if role is not None:
+                raise ValueError('Unterminated bpftrace stack')
+            role, stack = start.group(1), []
+            line = start.group(2).strip()
+        if role is None:
+            continue
+        end = re.match(r'^(.*?)\]:\s*(\d+)$', line)
+        if end:
+            if end.group(1).strip():
+                stack.append(end.group(1).strip())
+            if not stack:
+                stack = ['[unknown stack]']
+            counts[(role, *reversed(stack))] += int(end.group(2))
+            role, stack = None, []
+        elif line:
+            stack.append(re.sub(r'\+(?:0x[0-9a-fA-F]+|\d+)$', '', line))
+    if role is not None:
+        raise ValueError('Incomplete bpftrace map output')
+    return counts
+
+
+def run_offcpu(directory, variant, c, exe, bpf):
+    directory.mkdir()
+    script = directory/'dma-offcpu.bt'
+    script.write_text(OFFCPU.replace('WORKER_PROBES', WORKER_PROBES if c['interface']=='async' else ''))
+    # command_run creates its own directory and independently validates DMA counts.
+    out = directory/'capture'
+    raw = out/'blocked-stacks.txt'
+    argv = [bpf['path'], '-q', '-o', str(raw), str(script), '-c', shlex.join(native_workload(exe,c))]
+    status = command_run(out, 'bpftrace-offcpu', argv, c)
+    (directory/'status.json').write_text(json.dumps(status,indent=2)+'\n')
+    if status['status'] != 'ok':
+        detail = (out/'stderr.log').read_text(errors='replace')[-12000:]
+        raise RuntimeError(f'bpftrace offcpu failed: {status}\n{detail}')
+    with raw.open() as f:
+        counts = fold_offcpu(f)
+    if not counts or not any(k[0]=='caller' for k in counts):
+        raise ValueError('Missing caller blocked stack samples')
+    if c['interface']=='async' and not any(k[0]=='worker' for k in counts):
+        raise ValueError('Missing DMA worker blocked stack samples')
+    if not any(any('fpgagpu_' in f or 'channel_work' in f for f in k) for k in counts):
+        raise ValueError('No DMA call-chain symbols in blocked stack samples')
+    write_folded(directory/'offcpu.folded', counts)
+    render(directory/'offcpu.svg', counts, f'{variant} / {c["bytes"]} B / blocked off-CPU', 'ns')
+    totals = {role:sum(n for k,n in counts.items() if k[0]==role) for role in ('caller','worker')}
+    (directory/'offcpu-summary.json').write_text(json.dumps(dict(
+        role_ns=totals, stack_count=len(counts),
+        scope='DMA ioctl / channel_work; whole command incl warmup and verification',
+        metric='blocked switch-out to next switch-in, includes wake-to-run delay; excludes runnable preemption and pending FIFO residency',
+        unit='ns'), indent=2)+'\n')
+    print(f'PASS offcpu {variant} {c["bytes"]} B: {totals}', flush=True)
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--variant', choices=('v1','v2','v3d8','v3d64'), required=True)
     parser.add_argument('--output', type=Path, required=True)
@@ -219,228 +274,6 @@ def fold_offcpu(lines):
             render(directory/f'{name}.svg', counts, f'{args.variant} / {size} B / {name} CPU flame graph')
         print(f'PASS flame {args.variant} {size} B: {stats}', flush=True)
         run_offcpu(directory/'offcpu', args.variant, c, exe, bpf)
-
-
-if __name__ == '__main__':
-    main()
-, line)
-        if start:
-            if role is not None:
-                raise ValueError('Unterminated bpftrace stack')
-            role, stack = start.group(1), []
-            line = start.group(2).strip()
-        if role is None:
-            continue
-        end = re.match(r'^(.*?)\]:\s*(\d+)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--variant', choices=('v1','v2','v3d8','v3d64'), required=True)
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise ValueError('Output directory must be empty')
-    _, _, polling, coarse = VARIANTS[args.variant]
-    params = Path('/sys/module/fpgagpu_driver/parameters')
-    expected = dict(dma_polling='Y' if polling else 'N', dma_coarse_locking='Y' if coarse else 'N',
-                    dma_channel_limit='2')
-    actual = {k:(params/k).read_text().strip() for k in expected}
-    if actual != expected:
-        raise ValueError(f'Wrong driver settings: {actual}')
-    perf = version('perf')
-    if not perf.get('path'):
-        raise RuntimeError('perf is required for flame graphs')
-    policies = policy_settings()
-    (root/'metadata.json').write_text(json.dumps(dict(variant=args.variant, perf=perf, settings=actual,
-        policies=policies, event='cpu-clock', frequency_hz=199, call_graph='fp',
-        scope='system-wide whole command including setup/warmup/verification',
-        dma_filter='benchmark_dma* comm OR fpgagpu_driver module/fpgagpu_* symbol in stack',
-        caveat='FP user stacks may be incomplete; IRQs can appear in interrupted task; excludes off-CPU waits'), indent=2)+'\n')
-    exe = Path(__file__).resolve().parent/'benchmark_dma_process'
-    for size in WORK:
-        if policy_settings() != policies:
-            raise ValueError('CPU policy changed during experiment')
-        c = config(args.variant, size)
-        directory = root/f'b{size}'
-        data = directory/'perf.data'
-        argv = [perf['path'], 'record', '-a', '-e', 'cpu-clock', '-F', '199',
-                '--call-graph', 'fp', '-o', str(data), '--', *native_workload(exe,c)]
-        status = command_run(directory, 'perf-record', argv, c)
-        (directory/'status.json').write_text(json.dumps(status,indent=2)+'\n')
-        if status['status'] != 'ok':
-            raise RuntimeError(f'perf record failed: {status}')
-        script = directory/'perf.script'
-        with script.open('w') as out, (directory/'perf-script.stderr').open('w') as err:
-            subprocess.run([perf['path'], 'script', '-i', str(data),
-                            '-F', 'comm,pid,tid,time,event,ip,sym,dso'],
-                           stdout=out, stderr=err, check=True, timeout=120)
-        with script.open() as f:
-            system, dma, stats = fold(f)
-        (directory/'samples.json').write_text(json.dumps(stats,indent=2)+'\n')
-        if not dma or not stats['module_samples'] or stats['empty_stacks'] > stats['headers'] * .1:
-            raise ValueError(f'Missing DMA symbols or unusable stacks: {stats}')
-        for name, counts in [('system',system),('dma',dma)]:
-            write_folded(directory/f'{name}.folded', counts)
-            render(directory/f'{name}.svg', counts, f'{args.variant} / {size} B / {name} CPU flame graph')
-        print(f'PASS flame {args.variant} {size} B: {stats}', flush=True)
-
-
-if __name__ == '__main__':
-    main()
-, line)
-        if end:
-            if end.group(1).strip():
-                stack.append(end.group(1).strip())
-            if not stack:
-                stack = ['[unknown stack]']
-            counts[(role, *reversed(stack))] += int(end.group(2))
-            role, stack = None, []
-        elif line:
-            stack.append(re.sub(r'\+(?:0x[0-9a-fA-F]+|\d+)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--variant', choices=('v1','v2','v3d8','v3d64'), required=True)
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise ValueError('Output directory must be empty')
-    _, _, polling, coarse = VARIANTS[args.variant]
-    params = Path('/sys/module/fpgagpu_driver/parameters')
-    expected = dict(dma_polling='Y' if polling else 'N', dma_coarse_locking='Y' if coarse else 'N',
-                    dma_channel_limit='2')
-    actual = {k:(params/k).read_text().strip() for k in expected}
-    if actual != expected:
-        raise ValueError(f'Wrong driver settings: {actual}')
-    perf = version('perf')
-    if not perf.get('path'):
-        raise RuntimeError('perf is required for flame graphs')
-    policies = policy_settings()
-    (root/'metadata.json').write_text(json.dumps(dict(variant=args.variant, perf=perf, settings=actual,
-        policies=policies, event='cpu-clock', frequency_hz=199, call_graph='fp',
-        scope='system-wide whole command including setup/warmup/verification',
-        dma_filter='benchmark_dma* comm OR fpgagpu_driver module/fpgagpu_* symbol in stack',
-        caveat='FP user stacks may be incomplete; IRQs can appear in interrupted task; excludes off-CPU waits'), indent=2)+'\n')
-    exe = Path(__file__).resolve().parent/'benchmark_dma_process'
-    for size in WORK:
-        if policy_settings() != policies:
-            raise ValueError('CPU policy changed during experiment')
-        c = config(args.variant, size)
-        directory = root/f'b{size}'
-        data = directory/'perf.data'
-        argv = [perf['path'], 'record', '-a', '-e', 'cpu-clock', '-F', '199',
-                '--call-graph', 'fp', '-o', str(data), '--', *native_workload(exe,c)]
-        status = command_run(directory, 'perf-record', argv, c)
-        (directory/'status.json').write_text(json.dumps(status,indent=2)+'\n')
-        if status['status'] != 'ok':
-            raise RuntimeError(f'perf record failed: {status}')
-        script = directory/'perf.script'
-        with script.open('w') as out, (directory/'perf-script.stderr').open('w') as err:
-            subprocess.run([perf['path'], 'script', '-i', str(data),
-                            '-F', 'comm,pid,tid,time,event,ip,sym,dso'],
-                           stdout=out, stderr=err, check=True, timeout=120)
-        with script.open() as f:
-            system, dma, stats = fold(f)
-        (directory/'samples.json').write_text(json.dumps(stats,indent=2)+'\n')
-        if not dma or not stats['module_samples'] or stats['empty_stacks'] > stats['headers'] * .1:
-            raise ValueError(f'Missing DMA symbols or unusable stacks: {stats}')
-        for name, counts in [('system',system),('dma',dma)]:
-            write_folded(directory/f'{name}.folded', counts)
-            render(directory/f'{name}.svg', counts, f'{args.variant} / {size} B / {name} CPU flame graph')
-        print(f'PASS flame {args.variant} {size} B: {stats}', flush=True)
-
-
-if __name__ == '__main__':
-    main()
-, '', line))
-    if role is not None:
-        raise ValueError('Incomplete bpftrace map output')
-    return counts
-
-
-def run_offcpu(directory, variant, c, exe, bpf):
-    directory.mkdir()
-    script = directory/'dma-offcpu.bt'
-    script.write_text(OFFCPU.replace('WORKER_PROBES', WORKER_PROBES if c['interface']=='async' else ''))
-    # command_run creates its own directory and independently validates DMA counts.
-    out = directory/'capture'
-    raw = out/'blocked-stacks.txt'
-    argv = [bpf['path'], '-q', '-o', str(raw), str(script), '-c', shlex.join(native_workload(exe,c))]
-    status = command_run(out, 'bpftrace-offcpu', argv, c)
-    (directory/'status.json').write_text(json.dumps(status,indent=2)+'\n')
-    if status['status'] != 'ok':
-        raise RuntimeError(f'bpftrace offcpu failed: {status}; inspect stderr.log')
-    with raw.open() as f:
-        counts = fold_offcpu(f)
-    if not counts or not any(k[0]=='caller' for k in counts):
-        raise ValueError('Missing caller blocked stack samples')
-    if c['interface']=='async' and not any(k[0]=='worker' for k in counts):
-        raise ValueError('Missing DMA worker blocked stack samples')
-    if not any(any('fpgagpu_' in f or 'channel_work' in f for f in k) for k in counts):
-        raise ValueError('No DMA call-chain symbols in blocked stack samples')
-    write_folded(directory/'offcpu.folded', counts)
-    render(directory/'offcpu.svg', counts, f'{variant} / {c["bytes"]} B / blocked off-CPU', 'ns')
-    totals = {role:sum(n for k,n in counts.items() if k[0]==role) for role in ('caller','worker')}
-    (directory/'offcpu-summary.json').write_text(json.dumps(dict(
-        role_ns=totals, stack_count=len(counts),
-        scope='DMA ioctl / channel_work; whole command incl warmup and verification',
-        metric='blocked switch-out to next switch-in, includes wake-to-run delay; excludes runnable preemption and pending FIFO residency',
-        unit='ns'), indent=2)+'\n')
-    print(f'PASS offcpu {variant} {c["bytes"]} B: {totals}', flush=True)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--variant', choices=('v1','v2','v3d8','v3d64'), required=True)
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise ValueError('Output directory must be empty')
-    _, _, polling, coarse = VARIANTS[args.variant]
-    params = Path('/sys/module/fpgagpu_driver/parameters')
-    expected = dict(dma_polling='Y' if polling else 'N', dma_coarse_locking='Y' if coarse else 'N',
-                    dma_channel_limit='2')
-    actual = {k:(params/k).read_text().strip() for k in expected}
-    if actual != expected:
-        raise ValueError(f'Wrong driver settings: {actual}')
-    perf = version('perf')
-    if not perf.get('path'):
-        raise RuntimeError('perf is required for flame graphs')
-    policies = policy_settings()
-    (root/'metadata.json').write_text(json.dumps(dict(variant=args.variant, perf=perf, settings=actual,
-        policies=policies, event='cpu-clock', frequency_hz=199, call_graph='fp',
-        scope='system-wide whole command including setup/warmup/verification',
-        dma_filter='benchmark_dma* comm OR fpgagpu_driver module/fpgagpu_* symbol in stack',
-        caveat='FP user stacks may be incomplete; IRQs can appear in interrupted task; excludes off-CPU waits'), indent=2)+'\n')
-    exe = Path(__file__).resolve().parent/'benchmark_dma_process'
-    for size in WORK:
-        if policy_settings() != policies:
-            raise ValueError('CPU policy changed during experiment')
-        c = config(args.variant, size)
-        directory = root/f'b{size}'
-        data = directory/'perf.data'
-        argv = [perf['path'], 'record', '-a', '-e', 'cpu-clock', '-F', '199',
-                '--call-graph', 'fp', '-o', str(data), '--', *native_workload(exe,c)]
-        status = command_run(directory, 'perf-record', argv, c)
-        (directory/'status.json').write_text(json.dumps(status,indent=2)+'\n')
-        if status['status'] != 'ok':
-            raise RuntimeError(f'perf record failed: {status}')
-        script = directory/'perf.script'
-        with script.open('w') as out, (directory/'perf-script.stderr').open('w') as err:
-            subprocess.run([perf['path'], 'script', '-i', str(data),
-                            '-F', 'comm,pid,tid,time,event,ip,sym,dso'],
-                           stdout=out, stderr=err, check=True, timeout=120)
-        with script.open() as f:
-            system, dma, stats = fold(f)
-        (directory/'samples.json').write_text(json.dumps(stats,indent=2)+'\n')
-        if not dma or not stats['module_samples'] or stats['empty_stacks'] > stats['headers'] * .1:
-            raise ValueError(f'Missing DMA symbols or unusable stacks: {stats}')
-        for name, counts in [('system',system),('dma',dma)]:
-            write_folded(directory/f'{name}.folded', counts)
-            render(directory/f'{name}.svg', counts, f'{args.variant} / {size} B / {name} CPU flame graph')
-        print(f'PASS flame {args.variant} {size} B: {stats}', flush=True)
 
 
 if __name__ == '__main__':
