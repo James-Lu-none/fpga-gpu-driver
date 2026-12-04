@@ -340,7 +340,8 @@ void fpgagpu_irq_enable(struct fpgagpu_dev *dev)
 	/* All user/channel sources route to the one allocated MSI vector. */
 	iowrite32(0, dev->dma_base + 0x2080);
 	iowrite32(0, dev->dma_base + 0x20a0);
-	iowrite32(BIT(0), dev->dma_base + IRQ_USER_EN_SET);
+	iowrite32(BIT(0) | (dev->frequency_supported ? BIT(1) : 0),
+		  dev->dma_base + IRQ_USER_EN_SET);
 	ioread32(dev->dma_base + 0x2040);
 }
 

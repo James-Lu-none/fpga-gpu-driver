@@ -1,5 +1,6 @@
 #include "../include/kmd/fpgagpu_core.h"
 #include "../include/kmd/fpgagpu_profile.h"
+#include "../include/kmd/fpgagpu_frequency.h"
 #include <linux/idr.h>
 
 /*
@@ -118,6 +119,8 @@ static ssize_t dma_channels_show(struct device *device,
 static DEVICE_ATTR_RO(dma_channels);
 
 static struct attribute *fpgagpu_attrs[] = {
+    &dev_attr_gpc_frequency_hz.attr,
+    &dev_attr_gpc_frequency_status.attr,
 	&dev_attr_dma_stats.attr,
 	&dev_attr_dma_channels.attr,
 	&dev_attr_dma_profile.attr,
@@ -313,6 +316,7 @@ static int fpgagpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = fpgagpu_dma_init(dev);
 	if (ret)
 		goto out_dma;
+	fpgagpu_frequency_init(dev);
 	ret = fpgagpu_dma_queue_init(dev);
 	if (ret)
 		goto out_dma;

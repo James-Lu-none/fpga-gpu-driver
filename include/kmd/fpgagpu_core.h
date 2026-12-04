@@ -168,6 +168,12 @@ struct fpgagpu_dev {
     void __iomem *csr_base;  /* BAR0: BRAM and GPU control registers */
     void __iomem *dma_base;  /* BAR1: XDMA configuration and status */
     int irq;                /* Linux IRQ number */
+    bool frequency_supported, frequency_failed, frequency_waiting;
+    struct mutex frequency_lock;
+    spinlock_t frequency_irq_lock;
+    struct completion frequency_finished;
+    u32 frequency_expected;
+    atomic64_t frequency_wakeups;
 
     struct fpgagpu_ring_buffer *ring; /* firmware ring in BRAM */
     spinlock_t global_lock;          /* serialize firmware ring producers */
