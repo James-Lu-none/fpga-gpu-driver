@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree
-from run_dma_flame import fold, render, write_folded
+from run_dma_flame import fold, fold_offcpu, render, write_folded
 
 
 class FlameTest(unittest.TestCase):
@@ -35,3 +35,24 @@ unrelated task 5/5  123.458: cpu-clock:
         self.assertEqual(stats['empty_stacks'],1)
         self.assertFalse(system)
         self.assertFalse(dma)
+
+    def test_offcpu_duration_weights(self):
+        sample = """@caller_ns[
+    __schedule+123
+    mutex_lock+4
+    fpgagpu_dma_transfer+12
+]: 123456
+@worker_ns[
+    schedule+4
+    channel_work+8
+]: 987654
+@worker_intervals: 42
+"""
+        counts = fold_offcpu(sample.splitlines())
+        self.assertEqual(counts[('caller','fpgagpu_dma_transfer','mutex_lock','__schedule')],123456)
+        self.assertEqual(counts[('worker','channel_work','schedule')],987654)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/'offcpu.svg'
+            render(p, counts, 'blocked', 'ns')
+            self.assertIn('ns', p.read_text())
+            ElementTree.parse(p)
