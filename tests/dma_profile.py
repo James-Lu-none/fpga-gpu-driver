@@ -4,7 +4,7 @@ from pathlib import Path
 SYSFS = Path('/sys/class/fpgagpu_class/fpgagpu0')
 
 
-FEATURES = {'stages': 1, 'locks': 2, 'pmon': 4, 'memory': 8, 'all': 15}
+FEATURES = {'pmon': 4, 'memory': 8, 'all': 12}
 STAGES = ('prepare', 'pin', 'map', 'descriptor', 'engine_acquire', 'engine_hold',
           'start_irq', 'irq_resume', 'retire', 'release')
 MEMORY = ('request_bytes', 'job_bytes', 'page_vector_bytes', 'sg_entry_bytes',
@@ -47,8 +47,11 @@ def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
         else:
             result.update({key: int(value) for key, value in fields.items()})
     features = result.get('features', 7)  # Historical snapshots predate memory instrumentation.
-    if not 0 < features <= 15:
+    native = result.get('schema') == 2
+    if not 0 < features <= 15 or native and features & ~12:
         raise ValueError('Invalid feature mask')
+    if native and (result['locks'] or result['metrics'] or stages_text is not None):
+        raise ValueError('Unexpected legacy timing fields in hardware-only profile')
     if stages_text is not None:
         for line in stages_text.splitlines():
             fields = dict(token.split('=', 1) for token in line.split())
@@ -65,11 +68,12 @@ def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
         result['memory'] = parse_memory(memory_text)
         if result['memory']['features'] != features:
             raise ValueError('Memory snapshot uses a different feature mask')
-    if result.get('enabled') != 0 or result.get('lost') != 0:
+    if result.get('enabled') != 0 or not native and result.get('lost') != 0:
         raise ValueError('Profile is active or contention samples were lost')
-    if result.get('spin_all_slowpaths') != 1:
+    if not native and result.get('spin_all_slowpaths') != 1:
         raise ValueError('Incomplete spinlock timing coverage')
-    if len(result['locks']) != 8 or len(result['metrics']) != (26 if stages_text is not None else 6) or len(result['engines']) != 2:
+    if len(result['engines']) != 2 or (not native and
+            (len(result['locks']) != 8 or len(result['metrics']) != (26 if stages_text is not None else 6))):
         raise ValueError('Incomplete kernel profile snapshot')
     for group in ('locks', 'metrics', 'engines'):
         if any(value < 0 for sample in result[group].values() for value in sample.values()):

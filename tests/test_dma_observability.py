@@ -31,6 +31,17 @@ class ObservabilityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_memory(text)
 
+    def test_hardware_only_schema_has_no_fabricated_timing(self):
+        raw = ('schema=2 enabled=0 features=12 clock_hz=125000000 window_ns=1000000000\n'
+               'engine=h2c cycles=12500000 beats=100 n=2 invalid=0\n'
+               'engine=c2h cycles=0 beats=0 n=0 invalid=0')
+        profile = parse_profile(raw, False, memory_text=memory_text().replace('features=15','features=12'))
+        self.assertEqual(profile['locks'], {})
+        self.assertEqual(profile['metrics'], {})
+        self.assertAlmostEqual(profile['engines']['h2c']['run_active_ratio'], 0.1)
+        with self.assertRaises(ValueError):
+            parse_profile(raw.replace('features=12','features=15'), False)
+
     def test_each_feature_is_independent(self):
         for mode, features in FEATURES.items():
             text = profile_text().replace('enabled=0', f'enabled=0 features={features}')
@@ -54,7 +65,7 @@ class ObservabilityTests(unittest.TestCase):
             sizes=[4096], depths=[64], modes=['h2c'], repeats=1,
             total_bytes=1048576, seed=0, profile_modes=list(FEATURES))
         cells = build_cells(args)
-        self.assertEqual(len(cells), 24)
+        self.assertEqual(len(cells), 16)
         self.assertEqual(sum(not c['profiled'] for c in cells), 4)
 
     def test_tradeoffs_use_matched_bare_and_optional_memory(self):

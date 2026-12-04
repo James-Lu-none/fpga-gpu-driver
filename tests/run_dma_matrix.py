@@ -13,6 +13,7 @@ import signal
 import time
 
 from dma_matrix_case import run_cell
+from dma_diagnostics import policy_settings
 from dma_matrix_report import report
 from dma_profile import FEATURES, SYSFS
 
@@ -27,7 +28,9 @@ def integers(text):
 def build_cells(args):
     cells = []
     legacy = getattr(args, 'legacy_sync', False)
-    variants = [('sync', 1)] + ([] if legacy else [('async', depth) for depth in args.depths])
+    variants = [] if getattr(args, 'async_only', False) else [('sync', 1)]
+    if not legacy and not getattr(args, 'sync_only', False):
+        variants += [('async', depth) for depth in args.depths]
     modes = [] if legacy or getattr(args, 'bare_only', False) else getattr(args, 'profile_modes', ['all'])
     for size in args.sizes:
         processes = args.processes + (args.extra_processes if size <= args.extra_max_bytes else [])
@@ -43,7 +46,9 @@ def build_cells(args):
             for profile_mode in ['bare', *modes]:
                 cells.append(dict(processes=count, bytes=size, mode=mode, interface=interface,
                                   depth=depth, repeat=repeat, profiled=profile_mode != 'bare', profile_mode=profile_mode, total_bytes=total,
-                                  operations_per_process=total // unit, legacy_sync=legacy))
+                                  operations_per_process=total // unit, legacy_sync=legacy,
+                                  warmup=getattr(args, 'warmup', 4),
+                                  sample_series=bool(getattr(args, 'diagnostic_series', False) and profile_mode != 'bare')))
     # Randomize matched pairs while keeping both passes of a workload together.
     paired = not (legacy or getattr(args, 'bare_only', False))
     stride = 1 + len(modes) if paired else 1
@@ -68,6 +73,12 @@ def main():
     work.add_argument('--operations-per-process', type=int)
     parser.add_argument('--profile-modes', nargs='+', choices=list(FEATURES), default=['all'])
     parser.add_argument('--bare-only', action='store_true')
+    interfaces = parser.add_mutually_exclusive_group()
+    interfaces.add_argument('--sync-only', action='store_true', help='Run only sync calls with current profiling-capable KMD')
+    interfaces.add_argument('--async-only', action='store_true', help='Run only async calls at the selected depths')
+    parser.add_argument('--warmup', type=int, default=4, help='Unmeasured warmup operations per process')
+    parser.add_argument('--diagnostic-series', action='store_true',
+                        help='Sample CPU/DMA state only during profiled cells')
     parser.add_argument('--legacy-sync', action='store_true', help='Historical sync-only KMD without profiling/async stats')
     parser.add_argument('--repeats', type=int, default=1)
     parser.add_argument('--seed', type=int, default=0)
@@ -75,6 +86,12 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
+    if args.async_only and args.legacy_sync:
+        parser.error('Historical KMD does not support async')
+    if not 0 <= args.warmup <= 1000:
+        parser.error('Invalid warmup count')
+    if args.diagnostic_series and (args.bare_only or args.legacy_sync):
+        parser.error('Diagnostic sampling requires a profiled pass')
     if (max(args.processes + args.extra_processes) > 64 or max(args.depths) > 64 or
             set(args.processes) & set(args.extra_processes) or args.repeats < 1 or
             args.repeats > 10 or args.case_timeout <= 0 or args.total_bytes < 1 or
@@ -91,6 +108,12 @@ def main():
         return
     if not args.legacy_sync and not (SYSFS / 'dma_profile_control').exists():
         parser.error('Load the profiling-capable KMD before running the matrix')
+    polling_param = Path('/sys/module/fpgagpu_driver/parameters/dma_polling')
+    polling = polling_param.exists() and polling_param.read_text().strip() == 'Y'
+    if polling and (not args.sync_only or args.legacy_sync):
+        parser.error('Polling ablation requires --sync-only on the current KMD')
+    for cell in cells:
+        cell['polling'] = polling
     if args.output.exists() and any(args.output.iterdir()):
         parser.error('Output directory must be empty; preserve earlier measurements')
     args.output.mkdir(parents=True, exist_ok=True)
@@ -100,6 +123,10 @@ def main():
                     config={key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                     planned_cells=len(cells), cpu0_governor=None, completed_cells=0)
     cpuinfo = Path('/proc/cpuinfo').read_text()
+    for name in ('dma_coarse_locking', 'dma_channel_limit', 'dma_polling'):
+        parameter = Path('/sys/module/fpgagpu_driver/parameters') / name
+        metadata[name] = parameter.read_text().strip() if parameter.exists() else None
+    metadata['cpu_policy_settings'] = policy_settings()
     metadata['hypervisor_cpu_flag'] = 'hypervisor' in cpuinfo
     metadata['kernel_accounting_config'] = None
     for config_path in (Path('/proc/config.gz'), Path('/boot/config-' + platform.release())):

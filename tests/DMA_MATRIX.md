@@ -64,36 +64,17 @@ synchronous callers compete with workers for the same channel mutex.
 | `matrix.csv` | Aggregate bytes divided by earliest child start to latest child end; exact pooled user latency p50/p95/p99, caller CPU/context switches and per-engine idle |
 | `workers.csv` | Per-PID operations, actual depth/peak, elapsed time, latency, User/Sys time, voluntary/involuntary context switches and admission pressure |
 | `cpu.csv` | Whole-machine and per-CPU `/proc/stat` tick deltas, including User, Sys, Hardirq, Softirq, Idle, Iowait and Steal |
-| `locks.csv` | Native Linux contention events for metadata mutex, lifetime rwsem, channel mutexes, IRQ and pending-list spinlocks |
-| `kernel-stages.csv` | Public ioctl entry to DMA completion-wait return, time inside completion wait, and async enqueue-to-dequeue time |
+| `locks.csv` | Historical-schema output only; empty with the hardware-only KMD |
+| `kernel-stages.csv` | Historical-schema output only; use bpftrace or ftrace for current function timing |
 | `hardware.csv` | Per-engine PMON cycles/data beats, observation window, configured AXI clock, active/idle ratios and validity counters |
 | `results.jsonl` and per-cell files | All counters, PMON cycles/data beats, DMA validation snapshots, child output and errors |
 | `metadata.json` | Kernel, CPU count/affinity, clock tick rate, governor, virtualization hints, seed and grid |
 
 User latency measures a complete sync ioctl, or async first SUBMIT attempt to
 successful WAIT reap. Async latency includes admission, queueing and result
-collection delay; it is not raw hardware latency. Kernel `ioctl_wait_*` starts
-at the submitting DMA_TRANSFER/DMA_SUBMIT ioctl entry and ends when the engine's
-completion wait returns (possibly in a worker). It excludes stop/drain and final
-cleanup. `completion_wait_*` measures just that wait. WAIT itself is a separate
-result-collection ioctl; this driver has no DMA `write()` path. Kernel quantiles
-are log2 histogram **upper bounds**, while counts/sums/max are exact samples.
-
-Each profiled pass enables the existing native `lock:contention_begin/end`
-tracepoints for this device's mutexes/rwsem. Linux 6.8 qspinlock events omit the
-short pending-bit path, so the four DMA spinlocks instead time a failed trylock
-through acquisition, with preemption disabled and the original IRQ state retained.
-Native spin events are excluded to avoid double counting. Uncontended spinlocks
-add no timing sample. This instrumentation is supported on non-RT kernels.
-`ns` is aggregate elapsed contention; `spin` is the elapsed optimistic/raw
-spinning phase, not pure CPU spin time. It can include interrupts, scheduling or
-guest preemption (raw DMA spin timing has preemption disabled).
-`sleep` and `rq` use scheduler sleep and runqueue counters during that same
-contention interval; they require CONFIG_SCHEDSTATS and the runtime sysctl.
-The runner enables/restores that sysctl. Missing accounting is blank, not zero.
-`vcsw`/`ivcsw` count switches during contended acquisitions; per-worker switches
-instead cover the entire workload. Zero contention events do not imply zero
-lock cost. Uncontended acquisitions and lock hold time are not measured.
+collection delay; it is not raw hardware latency. Generic kernel timing and lock contention now use native Linux profiling tools.
+Historical reports may contain `locks.csv` and `kernel-stages.csv`; schema 2
+does not measure or synthesize those fields.
 
 Caller rusage excludes asynchronous kernel workers. Whole-system CPU ticks
 include workers, interrupt execution and unrelated activity. Tick accounting
@@ -117,11 +98,10 @@ is `1 - sum(PMON cycles) / (AXI clock Hz * profiled wall seconds)`.
 This is **channel RUN duty**, including descriptor fetch/stalls, not PCIe bus
 utilization or power consumption. An unused direction correctly has 100% idle.
 The default `profile_clock_hz=125000000` matches this design's XDMA XCI AXI clock;
-update the read-only module parameter when using a different design. Lost lock
-events, invalid/overflowed PMON, inconsistent counts or implausible duty fail
+update the read-only module parameter when using a different design. Invalid/overflowed PMON, inconsistent counts or implausible duty fail
 validation instead of becoming convincing-looking zero load.
 
-PMON MMIO and timestamp/tracepoint accounting perturb timing. Every workload
+PMON MMIO and resource accounting perturb timing. Every workload
 therefore runs once with profiling off and once on. `summary.md` reports bare
 throughput/latency, profiled idle, and the change in elapsed time. Profiling
 results explain the profiled pass; they are not simultaneous measurements of
@@ -141,16 +121,14 @@ CPU accounting: [Linux /proc documentation](https://docs.kernel.org/filesystems/
 
 ## Independent diagnostics and memory tradeoffs
 
-The existing `dma_profile_control` still starts/stops an idle epoch. Select
-features through `dma_profile_features` before starting: stages=1, locks=2,
-PMON=4, memory=8; masks may be combined, and the default is 15 (all).
+The `dma_profile_control` interface starts/stops an idle epoch. Select
+`dma_profile_features` before starting: PMON=4, memory=8, both=12 (default).
 Active epochs and live requests reject feature changes. Stopped snapshots must
-be read before changing the feature mask. The bounded `dma_profile_stages` and
-`dma_memory` files supplement the original `dma_profile` snapshot.
+be read before changing the feature mask. `dma_memory` supplements `dma_profile`.
 
 ```sh
 sudo python3 tests/run_dma_matrix.py --processes 1,16 --sizes 4096,1048576 \
-    --depths 64 --modes h2c duplex --profile-modes stages locks pmon memory all \
+    --depths 64 --modes h2c duplex --profile-modes pmon memory all \
     --output /tmp/dma-tradeoffs
 ```
 
@@ -160,19 +138,6 @@ order inside it. `tradeoffs.csv`/`tradeoffs.md` compare elapsed time, p95 latenc
 throughput and memory costs without merging measurements from different modes.
 `memory.csv` contains per-category current/peak values plus fixed object sizes.
 Inactive diagnostic fields are unavailable, never fabricated as zero activity.
-
-Additional stages are prepare (aggregate), pin, DMA map, coherent descriptor
-allocation, engine mutex acquisition (including successful fast paths), engine
-hold, channel start to IRQ notification, notification to completion-wait return,
-retire (completion-wait return through stop/drain and IRQ synchronization), and
-release (teardown up to the final request free). Prepare contains pin/map/descriptor
-sub-stages; hold contains execution and retire. Do not add overlapping stages or
-percentiles. The IRQ saves one timestamp per terminal notification; histogram
-updates occur in process context. `irq_resume` includes an already-complete wait
-fast path and is not an isolated scheduler measurement. CPU timestamps cannot
-separate device finish from PCIe interrupt delivery; PMON measures device RUN duty.
-Failed preparation/acquisition and cancellation may have fewer stage samples;
-normal benchmark cells require expected counts for every measured stage.
 
 Memory counters follow successful allocations and their matching cleanup,
 including partial pinning and failed submissions. Quarantined requests retain
@@ -224,7 +189,7 @@ load, for same-image comparisons. It limits usable channels without changing the
 discovered hardware count or IRQ mapping; both configurations stop all present
 channels at probe/removal. Memory quotas remain per context/device, not per engine.
 
-`dma_stats`, `locks.csv` and stage histograms aggregate by direction for compatibility.
+`dma_stats` and aggregate PMON counters are grouped by direction.
 `dma_channels` and the additional `channels.csv` expose each physical channel's
 IRQ/completion/error deltas and PMON data. Direction RUN duty is normalized by
 all physical channels in that direction: cycles / (clock * window * channels).
@@ -233,3 +198,79 @@ Per-channel duty is available separately in `channels.csv`. The physical engine
 smoke test checks DMA and IRQ activity on every usable channel and no activity on
 software-disabled ones. Do not infer parallel-engine gains by comparing old Gen2
 x1 and new Gen2 x2 runs; use the same image/link and vary the software limit.
+
+## Synchronous locking-scope ablation
+
+Load the same module and bitstream with `dma_channel_limit=2 dma_coarse_locking=0`
+(reduced scope) or `dma_channel_limit=2 dma_coarse_locking=1` (coarse scope).
+Both use private per-request resources, the same MSI completion and per-engine
+mutex; only the synchronous lock scope differs. Coarse mode holds the mutex
+from before preparation through resource release. Async workers are unchanged.
+Run the matrix with `--sync-only` (not `--legacy-sync`), which retains profiling
+and correctness checks. Metadata records the module parameters. Use perf lock and native function
+profiling for contention and stage duration; no KMD lock or stage timing
+instrumentation remains.
+
+## Polling versus IRQ completion ablation
+
+Use the same current driver with `dma_coarse_locking=1 dma_channel_limit=2`
+for both arms. `dma_polling=1` disables only DMA channel IRQ delivery and
+busy-polls non-clearing channel status plus descriptor completion count, with a
+5-second monotonic timeout and signal handling. Firmware user MSI remains
+available. `dma_polling=0` uses the existing completion wait. Both retain
+stop/drain, IRQ synchronization, quarantine and private resource ownership.
+Use `--sync-only`; polling is a diagnostic baseline, not the old unsafe binary.
+Polling must complete every transfer with zero DMA IRQs. Native tracing can
+observe polling/IRQ paths; schema 2 has no in-driver stage timings. Compare
+caller CPU time per operation or byte and wall time, not CPU percentages alone.
+
+## Final matched evaluation helpers
+
+`--async-only` selects only the requested async depths while preserving profiling
+and correctness checks. `--warmup 16` uses unmeasured warmup operations per process.
+`--diagnostic-series` samples cumulative system CPU ticks, DMA completions and
+scaling_cur_freq (reported policy frequency, not hardware residency) approximately
+every 100 ms, and optional thermal zone values approximately every second, only
+inside profiled passes. Raw monotonic timestamps and before/after cpuidle counters
+are preserved in results.jsonl. Missing sysfs interfaces remain unavailable.
+These observations perturb timing and must not be combined with bare performance.
+No governor or frequency limits are changed by the harness; policy settings are
+recorded in metadata. CPU accounting is not energy measurement.
+
+## CPU attribution diagnostic
+
+The native benchmark records per-caller `/proc/self/schedstat` runtime and exact
+CLOCK_MONOTONIC workload bounds alongside rusage. The separate
+`run_dma_sched.py` pairs untraced and scheduler-traced cells without enabling the
+KMD profiler. An isolated tracefs instance records sched_switch, actual
+channel_work workqueue callback boundaries, hard IRQ and softirq entry/exit.
+The parser charges scheduled intervals to callers or DMA callbacks, subtracts
+observed IRQ handler intervals, and adds the exclusive device IRQ handler once.
+Trace buffers, loss statistics and raw compressed traces are preserved. Trace
+results are estimates: entry/exit, NMI, clock precision and tracing overhead are
+not fully resolved; schedstat and rusage use different accounting boundaries.
+The worker callback is identified by function, not the shared kworker name.
+
+## Native profiling workflow (schema 2)
+
+Current KMD exports only PMON and DMA-specific resource accounting. Feature masks
+are 4 (PMON), 8 (memory), 12 (both); historical lock/stage masks and the
+`dma_profile_stages` sysfs file are removed. Old artifacts remain readable by the
+historical parser. Use `sudo python3 run_dma_native.py --variant v2 --output /tmp/native-v2`
+with the corresponding module parameters. The runner first performs controlled
+bare and hardware-only passes, then independent native tool diagnostics:
+
+- `perf stat` (inherited caller events and a separate system-wide pass).
+- `perf lock contention -a -b` (requires a compatible perf/BPF build).
+- `bpftrace` kprobe/kretprobe histograms for attachable DMA functions.
+- `turbostat` (frequency, residency, and energy only when supported).
+- Native ftrace scheduler/workqueue/IRQ events; optional `trace-cmd extract` for
+  binary trace.dat / KernelShark. Retain the custom exclusive CPU attribution
+  arithmetic because it is scoped to actual DMA callbacks and caller windows.
+
+Native command wrappers include setup, warmup, and verification, unlike the
+controlled measurement window. Do not merge those measurements. Function
+histograms measure elapsed time, not CPU time, and nested functions overlap.
+Unavailable/failed native tools are reported with logs; no packages are
+installed or kernel policies changed. `--strict-tools` requires native tools
+when validating a fully provisioned DUT. No legacy stage/lock zeros are emitted.

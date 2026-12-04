@@ -35,6 +35,32 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_cells(args)
 
+    def test_sync_only_preserves_profiling(self):
+        args = argparse.Namespace(processes=[1, 4], extra_processes=[],
+            extra_max_bytes=4096, sizes=[256, 4096], depths=[1, 8, 64],
+            modes=['h2c', 'c2h'], repeats=3, total_bytes=32 * 1024 * 1024,
+            seed=0, sync_only=True, legacy_sync=False, bare_only=False,
+            profile_modes=['all'])
+        cells = build_cells(args)
+        self.assertEqual(len(cells), 48)
+        self.assertEqual({c['interface'] for c in cells}, {'sync'})
+        self.assertEqual({c['profile_mode'] for c in cells}, {'bare', 'all'})
+        self.assertFalse(any(c['legacy_sync'] for c in cells))
+
+    def test_final_async_only_and_diagnostic_sampling(self):
+        args = argparse.Namespace(processes=[1, 4, 16], extra_processes=[],
+            extra_max_bytes=4096, sizes=[1048576], depths=[8, 64],
+            modes=['h2c'], repeats=1, total_bytes=4 * 1024 ** 3,
+            seed=0, async_only=True, legacy_sync=False, bare_only=False,
+            profile_modes=['all'], diagnostic_series=True, warmup=16)
+        cells = build_cells(args)
+        self.assertEqual(len(cells), 12)
+        self.assertEqual({c['interface'] for c in cells}, {'async'})
+        self.assertEqual({c['depth'] for c in cells}, {8, 64})
+        self.assertTrue(all(c['sample_series'] == c['profiled'] for c in cells))
+        self.assertTrue(all(c['warmup'] == 16 for c in cells))
+        self.assertTrue(all(c['operations_per_process'] * c['processes'] == 4096 for c in cells))
+
     def test_hardware_idle_comes_from_counter_cycles(self):
         p = parse_profile(profile_text(), True)
         self.assertAlmostEqual(p['engines']['h2c']['run_idle_ratio'], 0.9)
@@ -68,6 +94,20 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(delta['cpus']['cpu']['percent']['hardirq'], 12.5)
         self.assertIsNone(delta['cpus']['cpu0']['percent']['system'])
         self.assertEqual(delta['system_context_switches'], 5)
+
+    def test_polling_requires_completion_without_dma_irqs(self):
+        before = dict(live_requests=0, async_jobs=0, async_bytes=0)
+        for channel in ('h2c', 'c2h'):
+            for field in ('done', 'irqs', 'timeouts', 'errors', 'drain_failures', 'faulted'):
+                before[f'{channel}_{field}'] = 0
+        after = dict(before, h2c_done=2)
+        check_stats(before, after, (2, 0), polling=True)
+        with self.assertRaises(ValueError):
+            check_stats(before, after, (2, 0))
+        with self.assertRaises(ValueError):
+            check_stats(before, dict(after, h2c_irqs=1), (2, 0), polling=True)
+        with self.assertRaises(ValueError):
+            check_stats(before, dict(after, h2c_done=1), (2, 0), polling=True)
 
     def test_missing_irq_or_unreleased_metadata_is_rejected(self):
         before = dict(live_requests=0, async_jobs=0, async_bytes=0)

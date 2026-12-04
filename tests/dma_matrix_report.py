@@ -118,8 +118,8 @@ def report(directory, records):
         lines.append('')
     lines += ['Detailed per-feature overhead and memory peaks: see tradeoffs.md, tradeoffs.csv and memory.csv.',
               'Profiling changes timing; reported hardware idle is PMON RUN duty over the profiled window, using the configured AXI clock.',
-              'Mutex/rwsem timings use native events. DMA spinlocks time failed trylock through acquisition, including the short qspinlock pending path. Contention events exclude hold time; engine_acquire/engine_hold stage metrics include successful fast-path acquisitions and hold intervals.',
-              'Mutex sleep/runqueue fields require enabled scheduler statistics; unavailable fields are blank, not zero.',
+              'Hardware-only schema has no KMD lock/stage timings. Use native Linux tools; historical schemas may include legacy timing rows.',
+              'Unavailable native or legacy measurements are blank, not zero.',
               'Caller CPU excludes async kernel workers; whole-system/per-CPU /proc/stat includes them and background activity.',
               'CPU percentages are tick-quantized; zero-tick windows are unavailable. Results are observational; no speed threshold.']
     (directory / 'summary.md').write_text('\n'.join(lines) + '\n')

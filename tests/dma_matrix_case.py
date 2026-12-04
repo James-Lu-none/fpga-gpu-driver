@@ -10,6 +10,8 @@ import subprocess
 import time
 
 from dma_profile import FEATURES, STAGES, SYSFS, cpu_delta, cpu_snapshot, parse_profile, parse_channels
+from dma_diagnostics import DiagnosticSeries, idle_snapshot
+from dma_sched_profile import SchedCapture, attribute
 
 
 class NativeRun:
@@ -20,12 +22,20 @@ class NativeRun:
                                         stderr=self.error_file, bufsize=0, start_new_session=True)
         self.buffer = b''
 
-    def receive(self, stage, timeout):
+    def receive(self, stage, timeout, sampler=None):
         deadline = time.monotonic() + timeout
+        next_sample = time.monotonic() + 0.1
         while b'\n' not in self.buffer:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
                 raise TimeoutError(f'Native benchmark waiting for {stage}')
+            delay = min(remaining, max(0, next_sample - now)) if sampler else remaining
+            if not select.select([self.process.stdout], [], [], delay)[0]:
+                if sampler and time.monotonic() >= next_sample:
+                    sampler()
+                    next_sample = time.monotonic() + 0.1
+                continue
             data = os.read(self.process.stdout.fileno(), 65536)
             if not data:
                 raise RuntimeError(f'Native benchmark exited before {stage}; inspect stderr.log')
@@ -75,7 +85,7 @@ def stop_when_idle(control):
             time.sleep(0.05)  # Error cleanup waits for file-release DMA retirement.
 
 
-def check_stats(before, after, expected, legacy=False):
+def check_stats(before, after, expected, legacy=False, polling=False):
     if legacy and 'async_jobs' in before:
         raise ValueError('Historical sync-only KMD expected, found async accounting')
     for name in (('live_requests',) if legacy else ('live_requests', 'async_jobs', 'async_bytes')):
@@ -84,7 +94,11 @@ def check_stats(before, after, expected, legacy=False):
     for channel, operations in zip(('h2c', 'c2h'), expected):
         if after[f'{channel}_done'] - before[f'{channel}_done'] != operations:
             raise ValueError(f'Wrong completed transfer count: {channel}')
-        if after[f'{channel}_irqs'] - before[f'{channel}_irqs'] < operations:
+        irqs = after[f'{channel}_irqs'] - before[f'{channel}_irqs']
+        if polling:
+            if irqs != 0:
+                raise ValueError(f'Unexpected DMA interrupts in polling mode: {channel}')
+        elif irqs < operations:
             raise ValueError(f'Missing DMA interrupts: {channel}')
         for field in ('timeouts', 'errors', 'drain_failures', 'faulted'):
             if after[f'{channel}_{field}'] != before[f'{channel}_{field}']:
@@ -100,7 +114,8 @@ def run_cell(config, directory, executable, timeout=180):
     directory.mkdir(parents=True)
     command = [str(executable), '--controlled', '--processes', str(config['processes']),
                '--bytes', str(config['bytes']), '--total-bytes', str(config['total_bytes']),
-               '--mode', config['mode'], '--depth', str(config['depth'])]
+               '--mode', config['mode'], '--depth', str(config['depth']),
+               '--warmup', str(config.get('warmup', 4))]
     if config['interface'] == 'async':
         command += ['--async']
     (directory / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
@@ -109,6 +124,7 @@ def run_cell(config, directory, executable, timeout=180):
     schedstats = Path('/proc/sys/kernel/sched_schedstats')
     previous = schedstats.read_text().strip() if schedstats.exists() else None
     profiling = False
+    trace = None
     feature_control = SYSFS / 'dma_profile_features'
     previous_features = feature_control.read_text() if not legacy and feature_control.exists() else None
     features = FEATURES[config.get('profile_mode', 'all')] if config['profiled'] else 0
@@ -123,12 +139,26 @@ def run_cell(config, directory, executable, timeout=180):
             profiling = True
         channel_path = SYSFS / 'dma_channels'
         before_channels = parse_channels(channel_path.read_text()) if not legacy and channel_path.exists() else None
+        series = DiagnosticSeries(dma_stats) if config.get('sample_series') and config['profiled'] else None
+        idle_before = idle_snapshot() if series else None
+        if series:
+            series.sample()
+        if config.get('sched_trace'):
+            if config['profiled'] or legacy:
+                raise ValueError('Scheduler trace must be independent of KMD profiling')
+            trace = SchedCapture(directory)
+            trace.start()
         before_dma, before_cpu = dma_stats(), cpu_snapshot()
         start = time.monotonic_ns()
         native.send('G')
-        native.receive('done', timeout)
+        native.receive('done', timeout, sampler=series.sample if series else None)
         end = time.monotonic_ns()
         after_cpu = cpu_snapshot()
+        if trace:
+            trace.stop()
+        if series:
+            series.sample()
+        idle_after = idle_snapshot() if series else None
         if profiling:
             stop_when_idle(control)
             profiling = False
@@ -138,9 +168,11 @@ def run_cell(config, directory, executable, timeout=180):
         if config['profiled']:
             raw = (SYSFS / 'dma_profile').read_text()
             (directory / 'kernel-profile.txt').write_text(raw)
-            stages = (SYSFS / 'dma_profile_stages').read_text()
+            stages_path = SYSFS / 'dma_profile_stages'
+            stages = stages_path.read_text() if stages_path.exists() else None
             memory = (SYSFS / 'dma_memory').read_text()
-            (directory / 'kernel-stages.txt').write_text(stages)
+            if stages is not None:
+                (directory / 'kernel-stages.txt').write_text(stages)
             (directory / 'kernel-memory.txt').write_text(memory)
             profile = parse_profile(raw, previous is not None and schedstats.read_text().strip() == '1', stages, memory)
         native.send('V')
@@ -158,17 +190,19 @@ def run_cell(config, directory, executable, timeout=180):
         operations = config['total_bytes'] // config['bytes']
         expected = (operations, 0) if config['mode'] == 'h2c' else (
             (0, operations) if config['mode'] == 'c2h' else (operations // 2, operations // 2))
-        check_stats(before_dma, after_dma, expected, legacy)
+        check_stats(before_dma, after_dma, expected, legacy, config.get('polling', False))
         if profile:
             for name, count in zip(('h2c', 'c2h'), expected):
                 if features & 4 and profile['engines'][name]['n'] != count:
                     raise ValueError(f'Measured hardware count differs: {name}')
                 queue_count = count if features & 1 and config['interface'] == 'async' else 0
-                if profile['metrics']['queue_' + name]['n'] != queue_count:
+                if profile['metrics'] and profile['metrics']['queue_' + name]['n'] != queue_count:
                     raise ValueError(f'Wrong queue measurement count: {name}')
                 if features & 1:
                     for stage in ('ioctl_wait', 'completion_wait', *STAGES):
-                        if profile['metrics'][stage + '_' + name]['n'] != count:
+                        # No IRQ notification/resume event exists in polling mode.
+                        stage_count = 0 if config.get('polling', False) and stage in ('start_irq', 'irq_resume') else count
+                        if profile['metrics'][stage + '_' + name]['n'] != stage_count:
                             raise ValueError(f'Wrong stage count: {stage}/{name}')
         if after_channels:
             for name, count in zip(('h2c', 'c2h'), expected):
@@ -180,6 +214,19 @@ def run_cell(config, directory, executable, timeout=180):
                     raise ValueError('Physical PMON counts do not match direction totals')
         result.update(channels_before=before_channels, channels_after=after_channels, config=config, cpu=cpu_delta(before_cpu, after_cpu), kernel=profile,
                       cpu_window_ns=end - start, stats_before=before_dma, stats_after=after_dma)
+        if series:
+            result['diagnostic_series'] = dict(samples=series.samples, start_ns=start, end_ns=end,
+                                               idle_before=idle_before, idle_after=idle_after)
+        if trace:
+            trace.save()
+            result['sched_attribution'] = attribute(trace.raw_path, result['workers'],
+                                                    start, end, trace.irq)
+            if config['interface'] == 'async' and not result['sched_attribution']['worker_callbacks']:
+                raise ValueError('No DMA worker callbacks in async trace')
+            if config['interface'] == 'sync' and result['sched_attribution']['worker_callbacks']:
+                raise ValueError('Unexpected DMA worker callbacks in synchronous trace')
+            if config.get('trace_cmd_export'):
+                result['trace_cmd_export'] = trace.export_native()
         (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         return result
     finally:
@@ -188,6 +235,8 @@ def run_cell(config, directory, executable, timeout=180):
             if control is not None:
                 stop_when_idle(control)
         finally:
+            if trace:
+                trace.close()
             if previous is not None and config['profiled']:
                 schedstats.write_text(previous + '\n')
             if previous_features is not None and config['profiled']:
