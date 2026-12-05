@@ -56,7 +56,7 @@ def main():
 
     control = SYSFS / 'dma_profile_control'
     features = SYSFS / 'dma_profile_features'
-    release_locked = Path('/sys/module/fpgagpu/parameters/dma_sync_release_locked')
+    release_locked = Path('/sys/module/fpgagpu_driver/parameters/dma_sync_release_locked')
     original_features = features.read_text()
     original_release_locked = release_locked.read_text()
     helpers = []
