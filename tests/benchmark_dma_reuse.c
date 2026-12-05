@@ -114,7 +114,7 @@ int main(void)
 		}
 		if (command[0] == 'S' || command[0] == 'L')
 			asynchronous = 0;
-		else if (command[0] == 'A')
+		else if (command[0] == 'A' || command[0] == 'Y')
 			asynchronous = 1;
 		else {
 			fprintf(stderr, "unknown command: %s", command);
@@ -125,7 +125,8 @@ int main(void)
 		end = now_ns();
 		printf("{\"stage\":\"done\",\"variant\":\"%s\",\"wall_ns\":%" PRIu64
 		       ",\"operations\":%u,\"error\":%d}\n",
-		       asynchronous ? "v3d1" : command[0] == 'L' ? "v2locked" : "v2",
+		       command[0] == 'Y' ? "v3yield" : asynchronous ? "v3d1" :
+		       command[0] == 'L' ? "v2locked" : "v2",
 		       end - start, OPERATIONS, error);
 		fflush(stdout);
 		if (error) {

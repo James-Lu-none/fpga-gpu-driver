@@ -47,9 +47,13 @@ def main():
     parser.add_argument('--processes', type=int, default=1)
     parser.add_argument('--release-ablation', action='store_true',
                         help='Compare v2, v2 release-under-lock, and v3')
+    parser.add_argument('--worker-yield-ablation', action='store_true',
+                        help='Compare v2, v3, and v3 forced to schedule after every job')
     args = parser.parse_args()
     if args.rounds < 2 or not 1 <= args.processes <= 64:
         raise ValueError('Require at least two balanced rounds and 1..64 processes')
+    if args.release_ablation and args.worker_yield_ablation:
+        raise ValueError('Select at most one ablation')
     args.output.mkdir(parents=True)
     if any(args.output.iterdir()):
         raise ValueError('Output directory must be empty')
@@ -57,8 +61,10 @@ def main():
     control = SYSFS / 'dma_profile_control'
     features = SYSFS / 'dma_profile_features'
     release_locked = Path('/sys/module/fpgagpu_driver/parameters/dma_sync_release_locked')
+    worker_yield = Path('/sys/module/fpgagpu_driver/parameters/dma_worker_yield_each')
     original_features = features.read_text()
     original_release_locked = release_locked.read_text()
+    original_worker_yield = worker_yield.read_text()
     helpers = []
     for index in range(args.processes):
         stderr = (args.output / f'stderr-{index}.log').open('w')
@@ -79,13 +85,19 @@ def main():
                          for item in ready]
         metadata = dict(ready=ready, initial_pagemap=initial_shape, processes=args.processes,
                         rounds=args.rounds, release_ablation=args.release_ablation,
+                        worker_yield_ablation=args.worker_yield_ablation,
                         order=('all six permutations of v2/v2locked/v3d1'
-                               if args.release_ablation else 'odd S-A-A-S; even A-S-S-A'))
+                               if args.release_ablation else
+                               'all six permutations of v2/v3d1/v3yield'
+                               if args.worker_yield_ablation else
+                               'odd S-A-A-S; even A-S-S-A'))
         (args.output / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
 
         for rnd in range(1, args.rounds + 1):
             if args.release_ablation:
                 order = tuple(permutations(('v2', 'v2locked', 'v3d1')))[(rnd - 1) % 6]
+            elif args.worker_yield_ablation:
+                order = tuple(permutations(('v2', 'v3d1', 'v3yield')))[(rnd - 1) % 6]
             else:
                 order = ('v2', 'v3d1', 'v3d1', 'v2') if rnd % 2 else ('v3d1', 'v2', 'v2', 'v3d1')
             for position, variant in enumerate(order, 1):
@@ -94,11 +106,13 @@ def main():
                 combined_hash = hashlib.sha256(''.join(
                     shape['pagemap_sha256'] for shape in shapes).encode()).hexdigest()
                 release_locked.write_text('1\n' if variant == 'v2locked' else '0\n')
+                worker_yield.write_text('1\n' if variant == 'v3yield' else '0\n')
                 control.write_text('1\n')
                 active = True
                 start = time.monotonic_ns()
                 for process, _ in helpers:
-                    process.stdin.write({'v2': 'S', 'v2locked': 'L', 'v3d1': 'A'}[variant] + '\n')
+                    process.stdin.write({'v2': 'S', 'v2locked': 'L', 'v3d1': 'A',
+                                         'v3yield': 'Y'}[variant] + '\n')
                     process.stdin.flush()
                 results = [json.loads(process.stdout.readline()) for process, _ in helpers]
                 end = time.monotonic_ns()
@@ -138,7 +152,9 @@ def main():
             process.stdin.flush()
         if any(process.wait(timeout=15) for process, _ in helpers):
             raise ValueError('Reuse helper failed')
-        variants = ('v2', 'v2locked', 'v3d1') if args.release_ablation else ('v2', 'v3d1')
+        variants = (('v2', 'v2locked', 'v3d1') if args.release_ablation else
+                    ('v2', 'v3d1', 'v3yield') if args.worker_yield_ablation else
+                    ('v2', 'v3d1'))
         by = {variant: [row for row in rows if row['variant'] == variant]
               for variant in variants}
         summary = []
@@ -170,12 +186,17 @@ def main():
             locked = by_summary['v2locked']
             lines += [f'v2locked/v2 wall ratio: {locked["wall_ms"] / base["wall_ms"]:.6f}',
                       f'v2locked/v2 RUN-cycle ratio: {locked["cycles_op"] / base["cycles_op"]:.6f}']
+        if args.worker_yield_ablation:
+            yielded = by_summary['v3yield']
+            lines += [f'v3yield/v2 wall ratio: {yielded["wall_ms"] / base["wall_ms"]:.6f}',
+                      f'v3yield/v2 RUN-cycle ratio: {yielded["cycles_op"] / base["cycles_op"]:.6f}']
         (args.output / 'dma-reuse-summary.md').write_text('\n'.join(lines) + '\n')
     finally:
         if active:
             stop_when_idle(control)
         features.write_text(original_features)
         release_locked.write_text(original_release_locked)
+        worker_yield.write_text(original_worker_yield)
         for process, stderr in helpers:
             if process.poll() is None:
                 process.terminate()

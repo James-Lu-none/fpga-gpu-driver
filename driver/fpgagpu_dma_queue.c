@@ -1,6 +1,12 @@
 #include "../include/kmd/fpgagpu_core.h"
 #include "../include/kmd/fpgagpu_profile.h"
 #include <linux/refcount.h>
+#include <linux/sched.h>
+
+/* Diagnostic ablation: break a worker's continuous per-engine queue drain. */
+static bool dma_worker_yield_each;
+module_param(dma_worker_yield_each, bool, 0644);
+MODULE_PARM_DESC(dma_worker_yield_each, "Force async DMA worker to schedule after every job");
 
 /* Context/result ownership and pending/worker ownership are separate references. */
 struct fpgagpu_dma_job {
@@ -99,6 +105,8 @@ static void channel_work(struct work_struct *work)
 		}
 		complete_all(&job->done);
 		job_put(job);
+		if (READ_ONCE(dma_worker_yield_each))
+			schedule();
 	}
 }
 
