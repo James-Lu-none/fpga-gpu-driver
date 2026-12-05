@@ -1,0 +1,30 @@
+// Monotonic CPU timestamps. ID and engine are emitted at explicit KMD boundaries.
+// Scheduler probes are limited to threads that have appeared in marker events.
+// The IRQ's current TID is unrelated to the DMA executor, so never track it.
+kprobe:fpgagpu_dispatch_mark
+{
+    $stage = (uint64)arg0;
+    if ($stage != 7) {
+        @tracked[(uint64)tid] = 1;
+    }
+    @marks = count();
+    printf("M %llu %llu %llu %llu %llu\n", nsecs, $stage,
+           (uint64)arg1, (uint64)arg2, (uint64)tid);
+}
+tracepoint:sched:sched_switch
+/@tracked[(uint64)args->prev_pid] || @tracked[(uint64)args->next_pid]/
+{
+    @switches = count();
+    printf("S %llu %llu %llu %llu\n", nsecs, (uint64)args->prev_pid,
+           (uint64)args->next_pid, (uint64)args->prev_state);
+}
+tracepoint:sched:sched_wakeup
+/@tracked[(uint64)args->pid]/
+{
+    @wakes = count();
+    printf("W %llu %llu\n", nsecs, (uint64)args->pid);
+}
+END
+{
+    clear(@tracked);
+}
