@@ -112,7 +112,7 @@ int main(void)
 			ret = 0;
 			break;
 		}
-		if (command[0] == 'S')
+		if (command[0] == 'S' || command[0] == 'L')
 			asynchronous = 0;
 		else if (command[0] == 'A')
 			asynchronous = 1;
@@ -125,7 +125,8 @@ int main(void)
 		end = now_ns();
 		printf("{\"stage\":\"done\",\"variant\":\"%s\",\"wall_ns\":%" PRIu64
 		       ",\"operations\":%u,\"error\":%d}\n",
-		       asynchronous ? "v3d1" : "v2", end - start, OPERATIONS, error);
+		       asynchronous ? "v3d1" : command[0] == 'L' ? "v2locked" : "v2",
+		       end - start, OPERATIONS, error);
 		fflush(stdout);
 		if (error) {
 			fprintf(stderr, "phase failed: %s\n", strerror(-error));

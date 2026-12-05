@@ -49,6 +49,11 @@ static bool dma_coarse_locking;
 module_param(dma_coarse_locking, bool, 0444);
 MODULE_PARM_DESC(dma_coarse_locking, "Hold per-engine mutex across sync prepare/execute/release");
 
+/* Experimental sync ablation: isolate release overlap without serializing prepare. */
+static bool dma_sync_release_locked;
+module_param(dma_sync_release_locked, bool, 0644);
+MODULE_PARM_DESC(dma_sync_release_locked, "Hold per-engine mutex through sync request release only");
+
 /* Diagnostic completion-mode ablation; firmware user IRQs remain enabled. */
 static bool dma_polling;
 module_param(dma_polling, bool, 0444);
@@ -618,6 +623,19 @@ int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
 		ret = fpgagpu_dma_prepare(ctx, param, false, &req);
 		if (ret)
 			return ret;
+		if (READ_ONCE(dma_sync_release_locked)) {
+			cfg = &dma_configs[req->engine_index];
+			ret = dma_engine_lock(dev, cfg);
+			if (ret) {
+				fpgagpu_dma_release(req);
+				return ret;
+			}
+			ret = dma_execute_locked(dev, req);
+			/* Match the worker's execute -> release -> next-job ordering. */
+			fpgagpu_dma_release(req);
+			dma_engine_unlock(dev, cfg);
+			return ret;
+		}
 		ret = fpgagpu_dma_execute(dev, req);
 		fpgagpu_dma_release(req);
 		return ret;

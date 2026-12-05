@@ -10,6 +10,7 @@ import statistics
 import struct
 import subprocess
 import time
+from itertools import permutations
 
 from dma_matrix_case import stop_when_idle
 from dma_profile import SYSFS, parse_profile
@@ -44,6 +45,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--rounds', type=int, default=4)
     parser.add_argument('--processes', type=int, default=1)
+    parser.add_argument('--release-ablation', action='store_true',
+                        help='Compare v2, v2 release-under-lock, and v3')
     args = parser.parse_args()
     if args.rounds < 2 or not 1 <= args.processes <= 64:
         raise ValueError('Require at least two balanced rounds and 1..64 processes')
@@ -53,7 +56,9 @@ def main():
 
     control = SYSFS / 'dma_profile_control'
     features = SYSFS / 'dma_profile_features'
+    release_locked = Path('/sys/module/fpgagpu/parameters/dma_sync_release_locked')
     original_features = features.read_text()
+    original_release_locked = release_locked.read_text()
     helpers = []
     for index in range(args.processes):
         stderr = (args.output / f'stderr-{index}.log').open('w')
@@ -73,22 +78,27 @@ def main():
         initial_shape = [pagemap_shape(item['pid'], item['buffer_addr'], item['bytes'])
                          for item in ready]
         metadata = dict(ready=ready, initial_pagemap=initial_shape, processes=args.processes,
-                        rounds=args.rounds,
-                        order='odd S-A-A-S; even A-S-S-A')
+                        rounds=args.rounds, release_ablation=args.release_ablation,
+                        order=('all six permutations of v2/v2locked/v3d1'
+                               if args.release_ablation else 'odd S-A-A-S; even A-S-S-A'))
         (args.output / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
 
         for rnd in range(1, args.rounds + 1):
-            order = ('v2', 'v3d1', 'v3d1', 'v2') if rnd % 2 else ('v3d1', 'v2', 'v2', 'v3d1')
+            if args.release_ablation:
+                order = tuple(permutations(('v2', 'v2locked', 'v3d1')))[(rnd - 1) % 6]
+            else:
+                order = ('v2', 'v3d1', 'v3d1', 'v2') if rnd % 2 else ('v3d1', 'v2', 'v2', 'v3d1')
             for position, variant in enumerate(order, 1):
                 shapes = [pagemap_shape(item['pid'], item['buffer_addr'], item['bytes'])
                           for item in ready]
                 combined_hash = hashlib.sha256(''.join(
                     shape['pagemap_sha256'] for shape in shapes).encode()).hexdigest()
+                release_locked.write_text('1\n' if variant == 'v2locked' else '0\n')
                 control.write_text('1\n')
                 active = True
                 start = time.monotonic_ns()
                 for process, _ in helpers:
-                    process.stdin.write(('A' if variant == 'v3d1' else 'S') + '\n')
+                    process.stdin.write({'v2': 'S', 'v2locked': 'L', 'v3d1': 'A'}[variant] + '\n')
                     process.stdin.flush()
                 results = [json.loads(process.stdout.readline()) for process, _ in helpers]
                 end = time.monotonic_ns()
@@ -128,8 +138,9 @@ def main():
             process.stdin.flush()
         if any(process.wait(timeout=15) for process, _ in helpers):
             raise ValueError('Reuse helper failed')
+        variants = ('v2', 'v2locked', 'v3d1') if args.release_ablation else ('v2', 'v3d1')
         by = {variant: [row for row in rows if row['variant'] == variant]
-              for variant in ('v2', 'v3d1')}
+              for variant in variants}
         summary = []
         for variant, group in by.items():
             summary.append(dict(variant=variant, n=len(group),
@@ -140,7 +151,8 @@ def main():
                                 physical_runs=statistics.median(row['physical_runs'] for row in group)
                                 if all(row['physical_runs'] is not None for row in group) else None))
         write_csv(args.output / 'dma-reuse-summary.csv', summary)
-        base, async_row = summary
+        by_summary = {row['variant']: row for row in summary}
+        base, async_row = by_summary['v2'], by_summary['v3d1']
         lines = ['# Same-buffer DMA sync/async ABBA experiment', '',
                  f'{args.processes} persistent processes, one fd and one mlocked '
                  f'{ready[0]["bytes"]}-byte buffer each; {ready[0]["operations"]} H2C operations '
@@ -154,11 +166,16 @@ def main():
         lines += ['', f'v3/v2 wall ratio: {async_row["wall_ms"] / base["wall_ms"]:.6f}',
                   f'v3/v2 RUN-cycle ratio: {async_row["cycles_op"] / base["cycles_op"]:.6f}',
                   'Raw phase profiles and pagemap hashes are retained in the artifact.']
+        if args.release_ablation:
+            locked = by_summary['v2locked']
+            lines += [f'v2locked/v2 wall ratio: {locked["wall_ms"] / base["wall_ms"]:.6f}',
+                      f'v2locked/v2 RUN-cycle ratio: {locked["cycles_op"] / base["cycles_op"]:.6f}']
         (args.output / 'dma-reuse-summary.md').write_text('\n'.join(lines) + '\n')
     finally:
         if active:
             stop_when_idle(control)
         features.write_text(original_features)
+        release_locked.write_text(original_release_locked)
         for process, stderr in helpers:
             if process.poll() is None:
                 process.terminate()
