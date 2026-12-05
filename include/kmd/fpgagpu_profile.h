@@ -24,8 +24,14 @@ struct fpgagpu_channel_profile {
 	atomic64_t cycles, beats, count, invalid;
 };
 
+struct fpgagpu_sg_profile {
+	atomic64_t pages, orig_nents, mapped_nents;
+	atomic64_t mapped_nents_min, mapped_nents_max;
+};
+
 struct fpgagpu_profile {
 	struct fpgagpu_channel_profile channel[FPGAGPU_DMA_MAX_ENGINES];
+	struct fpgagpu_sg_profile sg[2];
 	struct fpgagpu_memory_counter memory[FPGAGPU_MEMORY_METRICS];
 	atomic64_t memory_invalid;
 	atomic64_t cycles[2], data_beats[2], transfers[2], invalid[2];
@@ -41,7 +47,8 @@ ssize_t fpgagpu_channels_show(struct fpgagpu_dev *dev, char *buf);
 ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf);
 void fpgagpu_profile_pmon_start(void __iomem *base);
 void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
-			     void __iomem *base, bool success);
+			     void __iomem *base, bool success, unsigned int pages,
+			     unsigned int orig_nents, unsigned int mapped_nents);
 void fpgagpu_memory_change(struct fpgagpu_dev *dev, unsigned int metric, s64 delta);
 bool fpgagpu_memory_busy(struct fpgagpu_dev *dev);
 ssize_t fpgagpu_memory_show(struct fpgagpu_dev *dev, char *buf);

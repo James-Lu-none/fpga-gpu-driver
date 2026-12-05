@@ -27,8 +27,35 @@ void fpgagpu_profile_pmon_start(void __iomem *base)
 	iowrite32(BIT(2) | BIT(1) | BIT(0), base + 0xc0); /* RUN, CLEAR, AUTO */
 }
 
+static void profile_min_nonzero(atomic64_t *counter, u64 value)
+{
+	s64 old = atomic64_read(counter);
+
+	while ((!old || value < old) && atomic64_cmpxchg(counter, old, value) != old)
+		old = atomic64_read(counter);
+}
+
+static void profile_max(atomic64_t *counter, u64 value)
+{
+	s64 old = atomic64_read(counter);
+
+	while (value > old && atomic64_cmpxchg(counter, old, value) != old)
+		old = atomic64_read(counter);
+}
+
+static void profile_sg(struct fpgagpu_sg_profile *sg, unsigned int pages,
+		       unsigned int orig_nents, unsigned int mapped_nents)
+{
+	atomic64_add(pages, &sg->pages);
+	atomic64_add(orig_nents, &sg->orig_nents);
+	atomic64_add(mapped_nents, &sg->mapped_nents);
+	profile_min_nonzero(&sg->mapped_nents_min, mapped_nents);
+	profile_max(&sg->mapped_nents_max, mapped_nents);
+}
+
 void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
-			     void __iomem *base, bool success)
+			     void __iomem *base, bool success, unsigned int pages,
+			     unsigned int orig_nents, unsigned int mapped_nents)
 {
 	struct fpgagpu_profile *p = dev->profile;
 	struct fpgagpu_channel_profile *physical = &p->channel[channel];
@@ -45,6 +72,7 @@ void fpgagpu_profile_pmon_end(struct fpgagpu_dev *dev, unsigned int channel,
 	atomic64_inc(&physical->count);
 	channel %= 2;
 	atomic64_inc(&p->transfers[channel]);
+	profile_sg(&p->sg[channel], pages, orig_nents, mapped_nents);
 	if (!success || cycles_hi == U32_MAX || data_hi == U32_MAX ||
 	    (cycles_hi & BIT(16)) || (data_hi & BIT(16)) || !cycles || !beats) {
 		atomic64_inc(&physical->invalid);
@@ -130,13 +158,19 @@ ssize_t fpgagpu_profile_show(struct fpgagpu_dev *dev, char *buf)
 
 	down_read(&dev->io_sem);
 	window = p->start_ns ? (p->end_ns ?: ktime_get_ns()) - p->start_ns : 0;
-	n = sysfs_emit(buf, "schema=2 enabled=%u features=%u clock_hz=%lu window_ns=%llu\n",
+	n = sysfs_emit(buf, "schema=3 enabled=%u features=%u clock_hz=%lu window_ns=%llu\n",
 		dev->profile_enabled, dev->profile_features, profile_clock_hz, window);
-	for (i = 0; i < 2; ++i)
-		n += sysfs_emit_at(buf, n, "engine=%s channels=%u cycles=%lld beats=%lld n=%lld invalid=%lld\n",
+	for (i = 0; i < 2; ++i) {
+		struct fpgagpu_sg_profile *sg = &p->sg[i];
+
+		n += sysfs_emit_at(buf, n,
+			"engine=%s channels=%u cycles=%lld beats=%lld n=%lld invalid=%lld pages=%lld orig_nents=%lld mapped_nents=%lld mapped_nents_min=%lld mapped_nents_max=%lld\n",
 			i ? "c2h" : "h2c", dev->dma_hw_channels[i], atomic64_read(&p->cycles[i]),
 			atomic64_read(&p->data_beats[i]), atomic64_read(&p->transfers[i]),
-			atomic64_read(&p->invalid[i]));
+			atomic64_read(&p->invalid[i]), atomic64_read(&sg->pages),
+			atomic64_read(&sg->orig_nents), atomic64_read(&sg->mapped_nents),
+			atomic64_read(&sg->mapped_nents_min), atomic64_read(&sg->mapped_nents_max));
+	}
 	up_read(&dev->io_sem);
 	return n;
 }

@@ -77,7 +77,9 @@ def summarize(result,mode,rnd,variant,hz):
                trace_worker_switches_op=cpu['worker_switch_out_op'] if c['interface']=='async' else None,
                run_duty_pct=None,pinned_peak_bytes=None,kernel_accounted_peak_bytes=None,
                pending_peak=None,completed_results_peak=None,
-               hardware_cycles_op=None,hardware_window_ms=None)
+               hardware_cycles_op=None,hardware_window_ms=None,
+               sg_pages_op=None,sg_orig_nents_op=None,sg_mapped_nents_op=None,
+               sg_mapped_nents_min=None,sg_mapped_nents_max=None)
     k=result['kernel']
     if bool(k) != (mode=='hardware'):
         raise ValueError('Wrong hardware profiling mode')
@@ -90,6 +92,12 @@ def summarize(result,mode,rnd,variant,hz):
                    pending_peak=m['pending_requests']['peak'] if c['interface']=='async' else None,
                    completed_results_peak=m['completed_results']['peak'] if c['interface']=='async' else None,
                    hardware_cycles_op=eng['cycles']/ops,hardware_window_ms=k['window_ns']/1e6)
+        if eng.get('mapped_nents') is not None:
+            row.update(sg_pages_op=eng['pages']/ops,
+                       sg_orig_nents_op=eng['orig_nents']/ops,
+                       sg_mapped_nents_op=eng['mapped_nents']/ops,
+                       sg_mapped_nents_min=eng['mapped_nents_min'],
+                       sg_mapped_nents_max=eng['mapped_nents_max'])
     return row
 
 
@@ -140,7 +148,8 @@ def report(root,rows):
             continue
         base=by[row['mode'],row['bytes'],'v2']
         for metric in ('wall_ms','mib_s','caller_cpu_us_op','system_active_us_op',
-                       'trace_total_us_op','p95_us','pinned_peak_bytes','run_duty_pct'):
+                       'trace_total_us_op','p95_us','pinned_peak_bytes','run_duty_pct',
+                       'sg_mapped_nents_op'):
             a,b=base[metric],row[metric]
             if a is not None and b is not None:
                 comparisons.append(dict(mode=row['mode'],bytes=row['bytes'],variant=row['variant'],
@@ -183,6 +192,9 @@ def report(root,rows):
          ('trace_irq_us_op','Device IRQ us/op'),('trace_total_us_op','Attributed total us/op')])
     lines+=table('## E. Hardware and memory (separate PMON/memory profiling)','hardware',tuple(VARIANTS),
         [('run_duty_pct','Engine RUN duty %'),('hardware_cycles_op','RUN cycles/op'),
+         ('sg_pages_op','Pages/op'),('sg_orig_nents_op','Original SG/op'),
+         ('sg_mapped_nents_op','Mapped SG/op'),('sg_mapped_nents_min','Mapped min'),
+         ('sg_mapped_nents_max','Mapped max'),
          ('pinned_peak_bytes','Pinned peak B'),('kernel_accounted_peak_bytes','Accounted kernel peak B'),
          ('pending_peak','Pending requests peak')])
     lines+=['Peak depths are per-process maxima, not time-average or simultaneous system occupancy.',

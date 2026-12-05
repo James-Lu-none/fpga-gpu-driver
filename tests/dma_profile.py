@@ -47,7 +47,8 @@ def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
         else:
             result.update({key: int(value) for key, value in fields.items()})
     features = result.get('features', 7)  # Historical snapshots predate memory instrumentation.
-    native = result.get('schema') == 2
+    schema = result.get('schema')
+    native = schema in (2, 3)
     if not 0 < features <= 15 or native and features & ~12:
         raise ValueError('Invalid feature mask')
     if native and (result['locks'] or result['metrics'] or stages_text is not None):
@@ -95,6 +96,19 @@ def parse_profile(text, schedstats_enabled, stages_text=None, memory_text=None):
             raise ValueError(f'Invalid/unsupported hardware PMON: {name}')
         if engine.get('channels', 1) not in (1, 2):
             raise ValueError('Invalid PMON channel capacity')
+        if schema == 3:
+            sg_keys = ('pages', 'orig_nents', 'mapped_nents',
+                       'mapped_nents_min', 'mapped_nents_max')
+            if any(key not in engine for key in sg_keys):
+                raise ValueError('Missing SG shape counters')
+            pages, orig, mapped, minimum, maximum = (engine[key] for key in sg_keys)
+            if engine['n']:
+                if not (pages >= orig >= mapped >= engine['n'] and
+                        1 <= minimum <= maximum and
+                        minimum * engine['n'] <= mapped <= maximum * engine['n']):
+                    raise ValueError('Inconsistent SG shape counters')
+            elif any((pages, orig, mapped, minimum, maximum)):
+                raise ValueError('SG shape counters exist without transfers')
         ratio = engine['cycles'] / (clock * window * engine.get('channels', 1)) if features & 4 else None
         if ratio is None:
             if any(engine[key] for key in ('cycles', 'beats', 'n', 'invalid')):

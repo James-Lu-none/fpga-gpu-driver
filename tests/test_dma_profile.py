@@ -50,6 +50,12 @@ def main():
             profile = parse_profile((SYSFS / 'dma_profile').read_text(), previous is not None,
                                     None,
                                     (SYSFS / 'dma_memory').read_text())
+            if FEATURES[mode] & 4:
+                if profile.get('schema') != 3:
+                    raise ValueError('PMON profile does not expose SG shape schema 3')
+                measured = [engine for engine in profile['engines'].values() if engine['n']]
+                if not measured or not all(engine['mapped_nents'] for engine in measured):
+                    raise ValueError('No mapped SG segments were measured')
             if mode == 'all':
                 if not all(profile['engines'][name]['n'] for name in ('h2c', 'c2h')):
                     raise ValueError('No hardware transfers were measured')

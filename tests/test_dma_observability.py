@@ -42,6 +42,20 @@ class ObservabilityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_profile(raw.replace('features=12','features=15'), False)
 
+    def test_schema3_records_mapped_sg_shape(self):
+        raw = ('schema=3 enabled=0 features=4 clock_hz=125000000 window_ns=1000000000\n'
+               'engine=h2c cycles=12500000 beats=100 n=2 invalid=0 '
+               'pages=512 orig_nents=32 mapped_nents=10 mapped_nents_min=4 mapped_nents_max=6\n'
+               'engine=c2h cycles=0 beats=0 n=0 invalid=0 '
+               'pages=0 orig_nents=0 mapped_nents=0 mapped_nents_min=0 mapped_nents_max=0')
+        profile = parse_profile(raw, False)
+        self.assertEqual(profile['engines']['h2c']['mapped_nents'], 10)
+        self.assertEqual(profile['engines']['h2c']['mapped_nents_min'], 4)
+        for invalid in (raw.replace('mapped_nents=10', 'mapped_nents=33'),
+                        raw.replace('mapped_nents_min=4', 'mapped_nents_min=6')):
+            with self.assertRaises(ValueError):
+                parse_profile(invalid, False)
+
     def test_each_feature_is_independent(self):
         for mode, features in FEATURES.items():
             text = profile_text().replace('enabled=0', f'enabled=0 features={features}')

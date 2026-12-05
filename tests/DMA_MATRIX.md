@@ -138,6 +138,10 @@ order inside it. `tradeoffs.csv`/`tradeoffs.md` compare elapsed time, p95 latenc
 throughput and memory costs without merging measurements from different modes.
 `memory.csv` contains per-category current/peak values plus fixed object sizes.
 Inactive diagnostic fields are unavailable, never fabricated as zero activity.
+PMON profile schema 3 also records pinned pages, original SG entries and mapped
+DMA segments for every transfer. Evaluation reports expose their per-operation
+averages and mapped-segment min/max so descriptor fragmentation can be compared
+against hardware RUN cycles. Schema 2 artifacts remain readable.
 
 Memory counters follow successful allocations and their matching cleanup,
 including partial pinning and failed submissions. Quarantined requests retain

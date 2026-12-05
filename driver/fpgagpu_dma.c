@@ -508,7 +508,8 @@ static int request_run(struct fpgagpu_dev *dev,
 	/* Identical bounded retirement for both completion modes. */
 	stop_ret = stop_channel(dev, cfg);
 	if (fpgagpu_profile_has(dev, FPGAGPU_PROFILE_PMON))
-		fpgagpu_profile_pmon_end(dev, cfg->index, base, !ret && !stop_ret);
+		fpgagpu_profile_pmon_end(dev, cfg->index, base, !ret && !stop_ret,
+					 req->nr_pages, req->sgt.orig_nents, req->sgt.nents);
 	/* An IRQ may still hold req even after masking: wait before detaching/freeing it. */
 	synchronize_irq(dev->irq);
 	spin_lock_irqsave(&engine->irq_lock, flags);
