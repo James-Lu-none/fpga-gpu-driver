@@ -7,22 +7,43 @@ kprobe:fpgagpu_dispatch_mark
     if ($stage != 7) {
         @tracked[(uint64)tid] = 1;
     }
+    $now = nsecs;
     @marks = count();
-    printf("M %llu %llu %llu %llu %llu\n", nsecs, $stage,
+    printf("M %llu %llu %llu %llu %llu\n", $now, $stage,
            (uint64)arg1, (uint64)arg2, (uint64)tid);
+    if ($stage == 7) {
+        @irqcpu = count();
+        printf("I %llu %llu %llu\n", $now, (uint64)arg2, (uint64)cpu);
+    }
 }
 tracepoint:sched:sched_switch
 /@tracked[(uint64)args->prev_pid] || @tracked[(uint64)args->next_pid]/
 {
+    $now = nsecs;
     @switches = count();
-    printf("S %llu %llu %llu %llu\n", nsecs, (uint64)args->prev_pid,
+    printf("S %llu %llu %llu %llu\n", $now, (uint64)args->prev_pid,
            (uint64)args->next_pid, (uint64)args->prev_state);
+    if (@tracked[(uint64)args->next_pid]) {
+        @runcpu = count();
+        printf("R %llu %llu %llu\n", $now, (uint64)args->next_pid, (uint64)cpu);
+    }
 }
 tracepoint:sched:sched_wakeup
 /@tracked[(uint64)args->pid]/
 {
+    $now = nsecs;
     @wakes = count();
-    printf("W %llu %llu\n", nsecs, (uint64)args->pid);
+    printf("W %llu %llu\n", $now, (uint64)args->pid);
+    @wakecpu = count();
+    printf("U %llu %llu %llu %llu\n", $now, (uint64)args->pid,
+           (uint64)cpu, (uint64)args->target_cpu);
+}
+tracepoint:sched:sched_waking
+/@tracked[(uint64)args->pid]/
+{
+    @waking = count();
+    printf("K %llu %llu %llu %llu\n", nsecs, (uint64)args->pid,
+           (uint64)cpu, (uint64)args->target_cpu);
 }
 END
 {

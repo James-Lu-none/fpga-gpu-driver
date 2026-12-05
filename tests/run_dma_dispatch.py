@@ -16,6 +16,7 @@ import sys
 from dma_matrix_case import dma_stats, check_stats
 from dma_diagnostics import policy_settings
 from dma_dispatch_report import analyze
+from dma_wakeup_report import analyze_wakeup
 
 
 def run(argv,root,name,env=None):
@@ -72,7 +73,7 @@ def main():
     script=root/'dma-dispatch.bt'
     shutil.copyfile(here/'dma_dispatch.bt',script)
     child=common+[str(root/'traced'),'--dispatch-trace']
-    env=dict(os.environ,BPFTRACE_PERF_RB_PAGES='256')
+    env=dict(os.environ,BPFTRACE_PERF_RB_PAGES='512')
     run([bpf,'-q','-o',str(root/'events.txt'),str(script),'-c',shlex.join(child)],root,'traced',env)
     if policy_settings()!=policies:
         raise ValueError('CPU policy changed during trace')
@@ -95,6 +96,7 @@ def main():
             comparisons.append(dict(mode=mode,variant=v,wall_ms=statistics.median(float(r['wall_ms']) for r in group),
                                     cycles_op=statistics.median(float(r['cycles_op']) for r in group)))
     analyze(root)
+    analyze_wakeup(root)
     report=root/'dma-dispatch-summary.md'
     with report.open('a') as f:
         f.write('\n## Instrumentation impact (separate same-buffer groups)\n\n| Mode | Variant | Wall ms | RUN cycles/op |\n|---|---|---:|---:|\n')
