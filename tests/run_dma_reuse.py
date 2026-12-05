@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ABBA sync/async comparison on one process, fd, buffer and page layout."""
+"""ABBA sync/async comparison on persistent processes, fds and page layouts."""
 import argparse
 import csv
 import hashlib
@@ -9,6 +9,7 @@ from pathlib import Path
 import statistics
 import struct
 import subprocess
+import time
 
 from dma_matrix_case import stop_when_idle
 from dma_profile import SYSFS, parse_profile
@@ -42,9 +43,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--rounds', type=int, default=4)
+    parser.add_argument('--processes', type=int, default=1)
     args = parser.parse_args()
-    if args.rounds < 2:
-        raise ValueError('At least two balanced rounds are required')
+    if args.rounds < 2 or not 1 <= args.processes <= 64:
+        raise ValueError('Require at least two balanced rounds and 1..64 processes')
     args.output.mkdir(parents=True)
     if any(args.output.iterdir()):
         raise ValueError('Output directory must be empty')
@@ -52,33 +54,47 @@ def main():
     control = SYSFS / 'dma_profile_control'
     features = SYSFS / 'dma_profile_features'
     original_features = features.read_text()
-    stderr = (args.output / 'stderr.log').open('w')
-    process = subprocess.Popen([str(Path(__file__).with_name('benchmark_dma_reuse'))],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=stderr, text=True, bufsize=1)
+    helpers = []
+    for index in range(args.processes):
+        stderr = (args.output / f'stderr-{index}.log').open('w')
+        process = subprocess.Popen([str(Path(__file__).with_name('benchmark_dma_reuse'))],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=stderr, text=True, bufsize=1)
+        helpers.append((process, stderr))
     active = False
     rows = []
     try:
-        ready = json.loads(process.stdout.readline())
-        if ready.get('stage') != 'ready':
+        ready = [json.loads(process.stdout.readline()) for process, _ in helpers]
+        if any(item.get('stage') != 'ready' for item in ready):
             raise ValueError(f'Invalid helper handshake: {ready}')
+        if len({(item['bytes'], item['operations']) for item in ready}) != 1:
+            raise ValueError('Helpers disagree on workload')
         features.write_text('4\n')
-        initial_shape = pagemap_shape(ready['pid'], ready['buffer_addr'], ready['bytes'])
-        metadata = dict(ready=ready, initial_pagemap=initial_shape, rounds=args.rounds,
+        initial_shape = [pagemap_shape(item['pid'], item['buffer_addr'], item['bytes'])
+                         for item in ready]
+        metadata = dict(ready=ready, initial_pagemap=initial_shape, processes=args.processes,
+                        rounds=args.rounds,
                         order='odd S-A-A-S; even A-S-S-A')
         (args.output / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
 
         for rnd in range(1, args.rounds + 1):
             order = ('v2', 'v3d1', 'v3d1', 'v2') if rnd % 2 else ('v3d1', 'v2', 'v2', 'v3d1')
             for position, variant in enumerate(order, 1):
-                shape = pagemap_shape(ready['pid'], ready['buffer_addr'], ready['bytes'])
+                shapes = [pagemap_shape(item['pid'], item['buffer_addr'], item['bytes'])
+                          for item in ready]
+                combined_hash = hashlib.sha256(''.join(
+                    shape['pagemap_sha256'] for shape in shapes).encode()).hexdigest()
                 control.write_text('1\n')
                 active = True
-                process.stdin.write(('A' if variant == 'v3d1' else 'S') + '\n')
-                process.stdin.flush()
-                result = json.loads(process.stdout.readline())
-                if result.get('stage') != 'done' or result.get('variant') != variant or result.get('error'):
-                    raise ValueError(f'Invalid helper result: {result}')
+                start = time.monotonic_ns()
+                for process, _ in helpers:
+                    process.stdin.write(('A' if variant == 'v3d1' else 'S') + '\n')
+                    process.stdin.flush()
+                results = [json.loads(process.stdout.readline()) for process, _ in helpers]
+                end = time.monotonic_ns()
+                if any(result.get('stage') != 'done' or result.get('variant') != variant or
+                       result.get('error') for result in results):
+                    raise ValueError(f'Invalid helper result: {results}')
                 stop_when_idle(control)
                 active = False
                 raw = (SYSFS / 'dma_profile').read_text()
@@ -86,25 +102,31 @@ def main():
                 (args.output / f'{label}.profile').write_text(raw)
                 profile = parse_profile(raw, False)
                 engine = profile['engines']['h2c']
-                if profile.get('schema') != 3 or engine['n'] != result['operations']:
+                operations = sum(result['operations'] for result in results)
+                if profile.get('schema') != 3 or engine['n'] != operations:
                     raise ValueError('Wrong PMON/SG transfer count')
                 rows.append(dict(round=rnd, position=position, variant=variant,
-                                 wall_ms=result['wall_ns'] / 1e6,
+                                 wall_ms=(end - start) / 1e6,
+                                 helper_wall_min_ms=min(result['wall_ns'] for result in results) / 1e6,
+                                 helper_wall_max_ms=max(result['wall_ns'] for result in results) / 1e6,
                                  cycles_op=engine['cycles'] / engine['n'],
+                                 run_duty_pct=100 * engine['run_active_ratio'],
                                  beats_op=engine['beats'] / engine['n'],
                                  pages_op=engine['pages'] / engine['n'],
                                  orig_nents_op=engine['orig_nents'] / engine['n'],
                                  mapped_nents_op=engine['mapped_nents'] / engine['n'],
                                  mapped_nents_min=engine['mapped_nents_min'],
                                  mapped_nents_max=engine['mapped_nents_max'],
-                                 pfn_visible=shape['pfn_visible'],
-                                 physical_runs=shape['physical_runs'],
-                                 pagemap_sha256=shape['pagemap_sha256']))
+                                 pfn_visible=all(shape['pfn_visible'] for shape in shapes),
+                                 physical_runs=sum(shape['physical_runs'] for shape in shapes)
+                                 if all(shape['physical_runs'] is not None for shape in shapes) else None,
+                                 pagemap_sha256=combined_hash))
                 write_csv(args.output / 'dma-reuse-runs.csv', rows)
 
-        process.stdin.write('Q\n')
-        process.stdin.flush()
-        if process.wait(timeout=15):
+        for process, _ in helpers:
+            process.stdin.write('Q\n')
+            process.stdin.flush()
+        if any(process.wait(timeout=15) for process, _ in helpers):
             raise ValueError('Reuse helper failed')
         by = {variant: [row for row in rows if row['variant'] == variant]
               for variant in ('v2', 'v3d1')}
@@ -113,19 +135,22 @@ def main():
             summary.append(dict(variant=variant, n=len(group),
                                 wall_ms=statistics.median(row['wall_ms'] for row in group),
                                 cycles_op=statistics.median(row['cycles_op'] for row in group),
+                                run_duty_pct=statistics.median(row['run_duty_pct'] for row in group),
                                 mapped_nents_op=statistics.median(row['mapped_nents_op'] for row in group),
                                 physical_runs=statistics.median(row['physical_runs'] for row in group)
                                 if all(row['physical_runs'] is not None for row in group) else None))
         write_csv(args.output / 'dma-reuse-summary.csv', summary)
         base, async_row = summary
         lines = ['# Same-buffer DMA sync/async ABBA experiment', '',
-                 f'One process, one fd, one mlocked {ready["bytes"]}-byte buffer; '
-                 f'{ready["operations"]} H2C operations per phase; {len(rows)} phases.', '',
-                 '| Variant | N | Median wall ms | Median RUN cycles/op | Median mapped SG/op |',
-                 '|---|---:|---:|---:|---:|']
+                 f'{args.processes} persistent processes, one fd and one mlocked '
+                 f'{ready[0]["bytes"]}-byte buffer each; {ready[0]["operations"]} H2C operations '
+                 f'per process/phase; {len(rows)} phases.', '',
+                 '| Variant | N | Median wall ms | Median RUN cycles/op | RUN duty % | Median mapped SG/op |',
+                 '|---|---:|---:|---:|---:|---:|']
         for row in summary:
             lines.append(f'| {row["variant"]} | {row["n"]} | {row["wall_ms"]:.3f} | '
-                         f'{row["cycles_op"]:.3f} | {row["mapped_nents_op"]:.3f} |')
+                         f'{row["cycles_op"]:.3f} | {row["run_duty_pct"]:.3f} | '
+                         f'{row["mapped_nents_op"]:.3f} |')
         lines += ['', f'v3/v2 wall ratio: {async_row["wall_ms"] / base["wall_ms"]:.6f}',
                   f'v3/v2 RUN-cycle ratio: {async_row["cycles_op"] / base["cycles_op"]:.6f}',
                   'Raw phase profiles and pagemap hashes are retained in the artifact.']
@@ -134,14 +159,15 @@ def main():
         if active:
             stop_when_idle(control)
         features.write_text(original_features)
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        stderr.close()
+        for process, stderr in helpers:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            stderr.close()
 
 
 if __name__ == '__main__':
