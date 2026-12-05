@@ -44,6 +44,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--rounds', type=int, default=4)
+    parser.add_argument('--dispatch-trace', action='store_true', help='Enable marker IDs only inside measured phases')
     parser.add_argument('--processes', type=int, default=1)
     parser.add_argument('--release-ablation', action='store_true',
                         help='Compare v2, v2 release-under-lock, and v3')
@@ -62,6 +63,10 @@ def main():
     features = SYSFS / 'dma_profile_features'
     release_locked = Path('/sys/module/fpgagpu_driver/parameters/dma_sync_release_locked')
     worker_yield = Path('/sys/module/fpgagpu_driver/parameters/dma_worker_yield_each')
+    trace_param = Path('/sys/module/fpgagpu_driver/parameters/dma_dispatch_trace')
+    original_trace = trace_param.read_text() if trace_param.exists() else None
+    if args.dispatch_trace and original_trace is None:
+        raise ValueError('Missing diagnostic dispatch marker parameter')
     original_features = features.read_text()
     original_release_locked = release_locked.read_text()
     original_worker_yield = worker_yield.read_text()
@@ -84,7 +89,7 @@ def main():
         initial_shape = [pagemap_shape(item['pid'], item['buffer_addr'], item['bytes'])
                          for item in ready]
         metadata = dict(ready=ready, initial_pagemap=initial_shape, processes=args.processes,
-                        rounds=args.rounds, release_ablation=args.release_ablation,
+                        rounds=args.rounds, dispatch_trace=args.dispatch_trace, release_ablation=args.release_ablation,
                         worker_yield_ablation=args.worker_yield_ablation,
                         order=('all six permutations of v2/v2locked/v3d1'
                                if args.release_ablation else
@@ -107,6 +112,8 @@ def main():
                     shape['pagemap_sha256'] for shape in shapes).encode()).hexdigest()
                 release_locked.write_text('1\n' if variant == 'v2locked' else '0\n')
                 worker_yield.write_text('1\n' if variant == 'v3yield' else '0\n')
+                if args.dispatch_trace:
+                    trace_param.write_text('1\n')
                 control.write_text('1\n')
                 active = True
                 start = time.monotonic_ns()
@@ -116,6 +123,8 @@ def main():
                     process.stdin.flush()
                 results = [json.loads(process.stdout.readline()) for process, _ in helpers]
                 end = time.monotonic_ns()
+                if args.dispatch_trace:
+                    trace_param.write_text('0\n')
                 if any(result.get('stage') != 'done' or result.get('variant') != variant or
                        result.get('error') for result in results):
                     raise ValueError(f'Invalid helper result: {results}')
@@ -130,7 +139,8 @@ def main():
                 if profile.get('schema') != 3 or engine['n'] != operations:
                     raise ValueError('Wrong PMON/SG transfer count')
                 rows.append(dict(round=rnd, position=position, variant=variant,
-                                 wall_ms=(end - start) / 1e6,
+                                 start_ns=start, end_ns=end,
+                                 operations=operations, wall_ms=(end - start) / 1e6,
                                  helper_wall_min_ms=min(result['wall_ns'] for result in results) / 1e6,
                                  helper_wall_max_ms=max(result['wall_ns'] for result in results) / 1e6,
                                  cycles_op=engine['cycles'] / engine['n'],
@@ -194,6 +204,8 @@ def main():
     finally:
         if active:
             stop_when_idle(control)
+        if original_trace is not None:
+            trace_param.write_text(original_trace)
         features.write_text(original_features)
         release_locked.write_text(original_release_locked)
         worker_yield.write_text(original_worker_yield)

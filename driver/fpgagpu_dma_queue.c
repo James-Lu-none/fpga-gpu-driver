@@ -2,6 +2,7 @@
 #include "../include/kmd/fpgagpu_profile.h"
 #include <linux/refcount.h>
 #include <linux/sched.h>
+#include "fpgagpu_dispatch_trace.h"
 
 /* Diagnostic ablation: break a worker's continuous per-engine queue drain. */
 static bool dma_worker_yield_each;
@@ -74,6 +75,8 @@ static void channel_work(struct work_struct *work)
 	struct fpgagpu_dma_job *job;
 
 	for (;;) {
+		u64 trace_id;
+
 		spin_lock(&engine->pending_lock);
 		if (list_empty(&engine->pending_list)) {
 			spin_unlock(&engine->pending_lock);
@@ -82,6 +85,7 @@ static void channel_work(struct work_struct *work)
 		job = list_first_entry(&engine->pending_list,
 				       struct fpgagpu_dma_job, pending_node);
 		list_del_init(&job->pending_node);
+		trace_id = fpgagpu_dispatch_request(DISPATCH_DEQUEUE, job->request);
 		if (job->memory_profiled)
 			fpgagpu_memory_change(dev, MEM_PENDING, -1);
 		spin_unlock(&engine->pending_lock);
@@ -103,6 +107,7 @@ static void channel_work(struct work_struct *work)
 			fpgagpu_memory_change(dev, MEM_RESULTS, 1);
 			job->result_counted = true;
 		}
+		fpgagpu_dispatch_emit(DISPATCH_PUBLISH, engine - dev->dma, trace_id);
 		complete_all(&job->done);
 		job_put(job);
 		if (READ_ONCE(dma_worker_yield_each))
@@ -243,6 +248,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
 	if (job->memory_profiled)
 		fpgagpu_memory_change(dev, MEM_PENDING, 1);
 	list_add_tail(&job->pending_node, &engine->pending_list);
+	fpgagpu_dispatch_request(DISPATCH_ENQUEUE, job->request);
 	queue_work(dev->dma_wq, &engine->work);
 	spin_unlock(&engine->pending_lock);
 	mutex_unlock(&dev->dma_queue_lock);

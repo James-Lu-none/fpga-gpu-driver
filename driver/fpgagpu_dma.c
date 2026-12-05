@@ -3,6 +3,7 @@
 #include <linux/iopoll.h>
 #include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
+#include "fpgagpu_dispatch_trace.h"
 
 /*
  * Common execution: prepare private resources -> own the channel -> start ->
@@ -88,6 +89,7 @@ static u32 channel_irq_mask(struct fpgagpu_dev *dev, const struct fpgagpu_dma_co
  */
 struct fpgagpu_dma_request {
 	unsigned int engine_index;
+	u64 dispatch_trace_id;
 	bool memory_profiled;
 	size_t page_vector_bytes;
 	size_t sg_entry_bytes;
@@ -111,6 +113,14 @@ struct fpgagpu_dma_request {
 	u32 irq_status;
 	u32 completed;
 };
+
+u64 fpgagpu_dispatch_request(unsigned int stage, struct fpgagpu_dma_request *req)
+{
+	u64 id = req->dispatch_trace_id;
+
+	fpgagpu_dispatch_emit(stage, req->engine_index, id);
+	return id;
+}
 
 static const struct fpgagpu_dma_config *select_channel(struct fpgagpu_context *ctx, u32 direction)
 {
@@ -393,6 +403,7 @@ void fpgagpu_dma_irq(struct fpgagpu_dev *dev, u32 sources)
 			 */
 			if (status == U32_MAX || (status & CH_ERRORS) ||
 			    !drop_completion(i % 2)) {
+				fpgagpu_dispatch_request(DISPATCH_IRQ_SIGNAL, req);
 				complete(&req->finished);
 			}
 		}
@@ -473,6 +484,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	req->started = true;
 	if (fpgagpu_profile_has(dev, FPGAGPU_PROFILE_PMON))
 		fpgagpu_profile_pmon_start(base);
+	fpgagpu_dispatch_request(DISPATCH_MMIO_START, req);
 	iowrite32(CH_BUSY | (dma_polling ? 0 : CH_EVENTS), base + CH_CTRL);
 	spin_unlock_irqrestore(&engine->irq_lock, flags);
 
@@ -485,6 +497,7 @@ static int request_run(struct fpgagpu_dev *dev,
 	else
 		waited = wait_for_completion_interruptible_timeout(&req->finished,
 							msecs_to_jiffies(DMA_TIMEOUT_MS));
+	fpgagpu_dispatch_request(DISPATCH_WAIT_RETURN, req);
 	/* Retire the IRQ cookie before any resource can be released/reused. */
 	spin_lock_irqsave(&engine->irq_lock, flags);
 	req->armed = false;
@@ -549,6 +562,7 @@ int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
 	struct fpgagpu_dev *dev = ctx->dev;
 	const struct fpgagpu_dma_config *cfg;
 	struct fpgagpu_dma_request *req;
+	u64 trace_id;
 	int ret;
 
 	/* Subtraction-based bounds checks avoid wrapping address + size on overflow. */
@@ -560,10 +574,14 @@ int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
 	cfg = select_channel(ctx, param->direction);
 	if (!cfg)
 		return -EINVAL;
+	trace_id = fpgagpu_dispatch_new_id();
+	fpgagpu_dispatch_emit(DISPATCH_PREPARE_BEGIN, cfg->index, trace_id);
 	ret = request_prepare(dev, cfg, param, longterm, &req);
 	if (ret)
 		return ret;
+	req->dispatch_trace_id = trace_id;
 	build_descriptors(req, param->ddr3_addr);
+	fpgagpu_dispatch_request(DISPATCH_PREPARED, req);
 	*result = req;
 	return 0;
 }
@@ -595,10 +613,13 @@ int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req
 	const struct fpgagpu_dma_config *cfg = &dma_configs[req->engine_index];
 	int ret;
 
+	fpgagpu_dispatch_request(DISPATCH_LOCK_BEGIN, req);
 	ret = dma_engine_lock(dev, cfg);
 	if (ret)
 		return ret;
+	fpgagpu_dispatch_request(DISPATCH_LOCK_ACQUIRED, req);
 	ret = dma_execute_locked(dev, req);
+	fpgagpu_dispatch_request(DISPATCH_UNLOCK_BEGIN, req);
 	dma_engine_unlock(dev, cfg);
 	return ret;
 }
@@ -606,8 +627,14 @@ int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req
 void fpgagpu_dma_release(struct fpgagpu_dma_request *req)
 {
 	/* A faulted engine owns its still-active request; never free it here. */
-	if (!req->active)
+	if (!req->active) {
+		u64 id = req->dispatch_trace_id;
+		unsigned int engine = req->engine_index;
+
+		fpgagpu_dispatch_emit(DISPATCH_RELEASE_BEGIN, engine, id);
 		request_release(req);
+		fpgagpu_dispatch_emit(DISPATCH_RELEASE_END, engine, id);
+	}
 }
 
 /* Existing ioctl stays synchronous; sharing helpers does not change its ABI. */
