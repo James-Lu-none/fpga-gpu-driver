@@ -2,7 +2,7 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from dma_dispatch_hist_report import parse, percentile, report, STAGES
+from dma_dispatch_hist_report import parse, percentile, report, scaled_integer, STAGES
 
 
 class DispatchHistogramTest(unittest.TestCase):
@@ -16,6 +16,17 @@ class DispatchHistogramTest(unittest.TestCase):
             self.assertEqual(histograms['stage', 1]['overflow'], 1)
             self.assertEqual(scalars, {'complete': 4, 'incomplete': 1})
             self.assertEqual(percentile(histograms['stage', 1]['bins'], .5), 500)
+
+    def test_bpftrace_binary_suffixes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory) / 'hist.txt'
+            raw.write_text('@gap_ns:\n[127000, 125K) 150 |@@|\n'
+                           '[125K, 129000) 72 |@|\n[500K, ...) 5 |@|\n')
+            histograms, _ = parse(raw)
+            histogram = histograms['gap', 0]
+            self.assertEqual(scaled_integer('125K'), 128000)
+            self.assertEqual(sum(count for _, _, count in histogram['bins']), 222)
+            self.assertEqual(histogram['overflow'], 5)
 
     def test_report_requires_every_stage(self):
         with tempfile.TemporaryDirectory() as directory:

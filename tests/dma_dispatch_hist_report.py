@@ -32,9 +32,21 @@ STAGES = {
 
 HEADER = re.compile(r'^@(stage_ns\[(\d+)\]|gap_ns):\s*$')
 SCALAR = re.compile(r'^@(complete|incomplete|unresolved):\s*(\d+)\s*$')
-FINITE = re.compile(r'^\s*\[\s*(-?\d+),\s*(-?\d+)\)\s+(\d+)\b')
-UNDER = re.compile(r'^\s*\[\s*\.\.\.,\s*(-?\d+)\)\s+(\d+)\b')
-OVER = re.compile(r'^\s*\[\s*(-?\d+),\s*\.\.\.\)\s+(\d+)\b')
+NUMBER = r'-?\d+(?:\.\d+)?[KMG]?'
+FINITE = re.compile(rf'^\s*\[\s*({NUMBER}),\s*({NUMBER})\)\s+({NUMBER})\b')
+UNDER = re.compile(rf'^\s*\[\s*\.\.\.,\s*({NUMBER})\)\s+({NUMBER})\b')
+OVER = re.compile(rf'^\s*\[\s*({NUMBER}),\s*\.\.\.\)\s+({NUMBER})\b')
+
+
+def scaled_integer(value):
+    """Parse bpftrace's binary K/M/G rendering (for example 125K == 128000)."""
+    scale = {'K': 1024, 'M': 1024 ** 2, 'G': 1024 ** 3}
+    multiplier = scale.get(value[-1], 1)
+    number = value[:-1] if multiplier != 1 else value
+    result = float(number) * multiplier
+    if not result.is_integer():
+        raise ValueError(f'Non-integral bpftrace histogram value: {value}')
+    return int(result)
 
 
 def parse(path):
@@ -59,22 +71,28 @@ def parse(path):
         under = UNDER.match(raw)
         over = OVER.match(raw)
         if finite:
-            lo, hi, count = map(int, finite.groups())
+            lo, hi, count = map(scaled_integer, finite.groups())
             histograms[current]['bins'].append((lo, hi, count))
         elif under:
-            _, count = map(int, under.groups())
+            _, count = map(scaled_integer, under.groups())
             histograms[current]['underflow'] += count
         elif over:
-            _, count = map(int, over.groups())
+            _, count = map(scaled_integer, over.groups())
             histograms[current]['overflow'] += count
     return histograms, scalars
 
 
-def percentile(bins, quantile):
-    total = sum(count for _, _, count in bins)
+def percentile(bins, quantile, underflow=0, overflow=0):
+    finite = sum(count for _, _, count in bins)
+    total = finite + underflow + overflow
     if not total:
         return None
     target = quantile * total
+    if target <= underflow:
+        return None
+    target -= underflow
+    if target > finite:
+        return None
     seen = 0
     for lo, hi, count in bins:
         if count and seen + count >= target:
@@ -97,10 +115,10 @@ def summarize(key, histogram, name):
                 finite_samples=finite, underflow=under, overflow=over,
                 approximate=bool(under or over),
                 mean_us=mean / 1000 if mean is not None else None,
-                median_us=(percentile(bins, .5) / 1000 if finite else None),
+                median_us=(percentile(bins, .5, under, over) / 1000 if finite else None),
                 stddev_us=(math.sqrt(variance) / 1000 if variance is not None else None),
-                p95_us=(percentile(bins, .95) / 1000 if finite else None),
-                p99_us=(percentile(bins, .99) / 1000 if finite else None),
+                p95_us=(percentile(bins, .95, under, over) / 1000 if finite else None),
+                p99_us=(percentile(bins, .99, under, over) / 1000 if finite else None),
                 min_bucket_us=(min((lo for lo, _, count in bins if count), default=None) / 1000
                                if finite else None),
                 max_bucket_us=(max((hi for _, hi, count in bins if count), default=None) / 1000
