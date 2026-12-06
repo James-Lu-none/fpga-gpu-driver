@@ -40,8 +40,18 @@ def counters(pids):
                 range_uj=int((path/'max_energy_range_uj').read_text()))
         except OSError:
             continue
+    # Host-wide per-CPU IPI counters; do not treat these as DMA attribution.
+    ipi={}
+    lines=Path('/proc/interrupts').read_text().splitlines()
+    ncpu=len(lines[0].split()) if lines else 0
+    for line in lines[1:]:
+        key,sep,rest=line.partition(':')
+        if sep and key.strip() in ('RES','CAL','TLB'):
+            fields=rest.split()
+            if len(fields)>=ncpu and all(x.isdigit() for x in fields[:ncpu]):
+                ipi[key.strip()]=[int(x) for x in fields[:ncpu]]
     return dict(caller_ticks=ticks,cpu_ticks=cpu,idle=idle_snapshot(),rapl=rapl,
-                policy=policy_settings())
+                ipi_counts=ipi,policy=policy_settings())
 
 
 class Placement:

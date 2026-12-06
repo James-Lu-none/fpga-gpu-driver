@@ -17,3 +17,5 @@ irqbalance state on exit. The latency fd is held only during its phase. Baseline
 and traced groups have separately allocated buffers; within each group all
 placements use identical physical buffers. CPU time and package energy are
 reported separately from software dispatch latency. No acceleration is presumed.
+
+Primary latency tracing does not emit per-idle-transition or per-IPI events. Phase snapshots retain idle residency, IPI counters and RAPL. Missing IRQ-only records are explicitly reported (maximum 0.5% per phase), affected adjacent pairs are excluded without bridging, and >=99% of original adjacent pairs must resolve per arm. All other lifecycle and hardware count checks remain strict.

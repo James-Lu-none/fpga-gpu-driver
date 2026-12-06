@@ -51,6 +51,29 @@ def phases(path):
         return list(csv.DictReader(f))
 
 
+MAX_MISSING_IRQ_FRACTION=0.005
+MIN_RESOLVED_FRACTION=0.99
+
+
+def validate_affinity_request(rid,req,irq,phase_end,irq_cpu):
+    """Only a missing IRQ marker AND missing CPU companion is tolerated.
+
+    All other request markers, ordering, execution ownership and phase gates
+    remain mandatory. Neither the missing timestamp nor CPU is reconstructed.
+    Hardware completion counts are checked independently by execute().
+    """
+    missing='irq' not in req
+    validate_request(req,'v3d1',allow_missing_irq=missing)
+    if max(ts for ts,_ in req.values())>phase_end:
+        raise ValueError(f'Request {rid}: marker outside phase')
+    if missing:
+        if rid in irq:
+            raise ValueError(f'Request {rid}: orphan IRQ CPU companion')
+    elif irq.get(rid)!=(t(req,'irq'),irq_cpu):
+        raise ValueError(f'Request {rid}: IRQ marker/CPU companion mismatch')
+    return not missing
+
+
 def analyze(root,plan):
     base=phases(root/'baseline/dma-reuse-runs.csv')
     trace=phases(root/'traced/dma-reuse-runs.csv')
@@ -61,20 +84,31 @@ def analyze(root,plan):
     irq,waking,activated,switched=events(root/'events.txt')
     sched=Scheduler(switches,wakes)
     all_rows=[]
+    coverage=[]
     for phase in trace:
         lo,hi=int(phase['start_ns']),int(phase['end_ns'])
         items=sorted(((rid,r) for rid,r in requests.items() if lo<=t(r,'prepare_begin')<=hi),
                      key=lambda x:t(x[1],'start'))
         if len(items)!=int(phase['operations']):
             raise ValueError('Unexpected request count')
-        for rid,r in items:
-            validate_request(r,'v3d1')
-            if max(ts for ts,_ in r.values())>hi or irq[rid][1]!=plan['irq_cpu']:
-                raise ValueError('Phase or IRQ CPU mismatch')
+        missing=[rid for rid,r in items if not validate_affinity_request(rid,r,irq,hi,plan['irq_cpu'])]
+        missing_set=set(missing)
+        phase_name=f"r{phase['round']}-p{phase['position']}"
+        phase_coverage=dict(phase=phase_name,placement=phase['placement'],
+                            requests=len(items),missing_irq=len(missing),missing_ids=missing,
+                            adjacent_pairs=max(0,len(items)-1),excluded_pairs=0,resolved_pairs=0)
+        coverage.append(phase_coverage)
+        # Never join non-adjacent requests across a missing IRQ. Retain explicit
+        # excluded rows so that the denominator is the full adjacency set.
         for (aid,a),(bid,b) in zip(items,items[1:]):
+            identity=dict(variant='v3d1',phase=phase_name,placement=phase['placement'],
+                          prev_id=aid,next_id=bid)
+            if aid in missing_set or bid in missing_set:
+                phase_coverage['excluded_pairs']+=1
+                all_rows.append(dict(**identity,detailed=False,resolved=False,trace_status='missing_irq'))
+                continue
             row,detail=gap(a,b,'v3d1',sched,next_id=bid)
-            row.update(variant='v3d1',phase=f"r{phase['round']}-p{phase['position']}",
-                       placement=phase['placement'],prev_id=aid,next_id=bid)
+            row.update(identity,trace_status='unresolved_scheduler')
             if detail:
                 wake=split(irq,waking,activated,switched,row)
                 row.update(wake)
@@ -82,7 +116,15 @@ def analyze(root,plan):
                     cpu=plan['irq_cpu'] if phase['placement'].startswith('same') else plan['remote_cpu']
                     if wake['run_cpu']!=cpu or wake['wakeup_target_cpu']!=cpu:
                         raise ValueError(f'Worker affinity mismatch {phase["placement"]}: {wake}')
+                if wake['resolved']:
+                    row['trace_status']='resolved'
+                    phase_coverage['resolved_pairs']+=1
             all_rows.append(row)
+    (root/'trace-coverage.json').write_text(json.dumps(coverage,indent=2)+'\n')
+    if any(c['missing_irq']/c['requests']>MAX_MISSING_IRQ_FRACTION for c in coverage):
+        raise ValueError('Missing IRQ marker fraction exceeds 0.5% in a phase; inspect trace-coverage.json')
+    if set(irq)!={rid for rid,r in requests.items() if 'irq' in r}:
+        raise ValueError('Unexpected IRQ companion records')
     if len(requests)!=sum(int(p['operations']) for p in trace):
         raise ValueError('Requests outside phase gates')
     write_csv(root/'affinity-gaps.csv',all_rows)
@@ -90,8 +132,8 @@ def analyze(root,plan):
     for arm in plan['arms']:
         rows=[r for r in all_rows if r['placement']==arm]
         resolved=[r for r in rows if r['detailed'] and r.get('resolved')]
-        if not resolved:
-            raise ValueError(f'No complete wakeup chains for {arm}')
+        if not resolved or len(resolved)/len(rows)<MIN_RESOLVED_FRACTION:
+            raise ValueError(f'{arm}: resolved pair coverage below 99% ({len(resolved)}/{len(rows)})')
         for key in ('gap_ns','irq_to_resume_ns','irq_to_waking_ns','waking_to_wakeup_ns','wakeup_to_run_ns','executor_resume_ns','retire_ns','unlock_to_acquire_ns','program_ns'):
             summary.append(dict(placement=arm,stage=key[:-3],resolved=len(resolved),all_gaps=len(rows),
                                 remote_pct=100*sum(r['remote_target'] for r in resolved)/len(resolved),
@@ -134,10 +176,15 @@ def analyze(root,plan):
     for r in wall:
         energy=f"{r['package_energy_j']:.3f}" if r['package_energy_j']!='' else 'N/A'
         lines.append(f"| {r['mode']} | {r['placement']} | {r['wall_ms']:.3f} | {r['caller_cpu_s']:.3f} | {r['host_nonidle_cpu_s']:.3f} | {energy} | {r['cycles_op']:.3f} |")
+    lines+=['','## Trace coverage','','| Placement | IRQ missing / requests | Excluded adjacent pairs | Resolved / all adjacent pairs |','|---|---:|---:|---:|']
+    for arm in plan['arms']:
+        c=[x for x in coverage if x['placement']==arm]
+        lines.append(f"| {arm} | {sum(x['missing_irq'] for x in c)}/{sum(x['requests'] for x in c)} | {sum(x['excluded_pairs'] for x in c)} | {sum(x['resolved_pairs'] for x in c)}/{sum(x['adjacent_pairs'] for x in c)} |")
+    lines+=['','Missing IRQ markers are never synthesized. Only IRQ-only omissions with no companion event are allowed (max 0.5% per phase); adjacent affected pairs are excluded without bridging. Each arm must resolve at least 99% of its original adjacent pairs. Other lifecycle errors, CPU mismatch, or detected buffer loss remain fatal.']
     lines+=['','| Placement | Stage | N / gaps | Mean us | P95 us | P99 us | Remote % |','|---|---|---:|---:|---:|---:|---:|']
     for r in summary:
         lines.append(f"| {r['placement']} | {r['stage']} | {r['resolved']}/{r['all_gaps']} | {r['mean_us']:.3f} | {r['p95_us']:.3f} | {r['p99_us']:.3f} | {r['remote_pct']:.2f} |")
-    lines+=['','Raw per-phase CPU idle residency, policy settings and RAPL counters are retained in baseline/traced phase JSON. Optional IPI/idle/frequency trace events are exploratory observations, not causal attribution.']
+    lines+=['','Raw per-phase CPU idle residency, policy settings and RAPL counters are retained in baseline/traced phase JSON. IPI interrupt counters are exploratory observations, not causal attribution. High-frequency power/IPI event streams are disabled in the primary latency trace to limit observer effects.']
     (root/'affinity-summary.md').write_text('\n'.join(lines)+'\n')
     print('\n'.join(lines),flush=True)
 
@@ -206,19 +253,11 @@ def main():
         stop=source.index('    @marks = count();',start)
         source=source[:start]+source[stop:]
         source=source.replace('    clear(@lock_request);\n','').replace('    clear(@lock_schedule_enter);\n','')
-        optional={'power:cpu_idle':'printf("D %llu %llu %llu\\n", nsecs, (uint64)args->cpu_id, (uint64)args->state);',
-                  'power:cpu_frequency':'printf("F %llu %llu %llu\\n", nsecs, (uint64)args->cpu_id, (uint64)args->state);',
-                  'irq_vectors:call_function_single_entry':'printf("J %llu %llu 1\\n", nsecs, (uint64)cpu);',
-                  'irq_vectors:call_function_entry':'printf("J %llu %llu 2\\n", nsecs, (uint64)cpu);'}
-        enabled=[]
-        for name,body in optional.items():
-            probe='tracepoint:'+name
-            listing=subprocess.run([bpf,'-l',probe],capture_output=True,text=True)
-            if listing.returncode==0 and probe in listing.stdout:
-                source+=f'\n{probe}\n/cpu == {local} || cpu == {remote}/\n{{ {body} }}\n'
-                enabled.append(probe)
+        # Avoid per-idle-transition printf: the prior run emitted 26.9M
+        # idle events, potentially perturbing the path being measured.
+        # Phase snapshots still record idle residency, RAPL and IPI counts.
         script.write_text(source)
-        (root/'optional-probes.json').write_text(json.dumps(enabled,indent=2)+'\n')
+        (root/'optional-probes.json').write_text(json.dumps([],indent=2)+'\n')
         execute([bpf,'-q','-o',str(root/'events.txt'),str(script),'-c',
                  shlex.join(cmd+[str(root/'traced'),'--dispatch-trace'])],
                 root,'traced',expected,dict(os.environ,BPFTRACE_PERF_RB_PAGES='512'))

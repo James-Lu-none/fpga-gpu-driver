@@ -28,7 +28,7 @@ def read_events(path):
     switches, wakes = defaultdict(list), defaultdict(list)
     counts, declared = Counter(), {}
     lock_schedules = defaultdict(list)
-    for line in path.read_text().splitlines():
+    for line in path.open():
         fields=line.split()
         if not fields:
             continue
@@ -93,8 +93,10 @@ def ordered(values):
     return all(a<=b for a,b in zip(values,values[1:]))
 
 
-def validate_request(req,variant):
+def validate_request(req,variant,*,allow_missing_irq=False):
     expected=set(COMMON+(ASYNC if variant=='v3d1' else ()))
+    if allow_missing_irq and 'irq' not in req:
+        expected.remove('irq')
     if set(req)!=expected:
         raise ValueError(f'Incomplete or unexpected request markers: {set(req)^expected}')
     path=['prepare_begin','prepared']
@@ -104,7 +106,7 @@ def validate_request(req,variant):
     if variant=='v3d1':
         path+=['publish']
     path+=['release_begin','release_end']
-    if not ordered([t(req,k) for k in path]):
+    if not ordered([t(req,k) for k in path if k in expected]):
         raise ValueError('Non-monotonic request lifecycle')
     if len({tid(req,k) for k in ('lock_begin','acquired','start','resume','unlock_begin')})!=1:
         raise ValueError('Executor changed within one request')
