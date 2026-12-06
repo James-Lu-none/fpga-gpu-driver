@@ -11,7 +11,7 @@ Run on the single-channel IRQ module as root:
     python3 tests/run_dma_affinity.py --pci <PCI BDF> --output <new directory>
 
 The runner fixes one MSI CPU, keeps callers off the tested cores, rotates default,
-same-core and different-core arms on persistent buffers, and adds two PM QoS arms
+same-CPU and different-core arms on persistent buffers, and adds two PM QoS arms
 when /dev/cpu_dma_latency is available. It restores IRQ and workqueue settings and
 irqbalance state on exit. The latency fd is held only during its phase. Baseline
 and traced groups have separately allocated buffers; within each group all

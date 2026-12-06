@@ -149,8 +149,9 @@ def main():
                 if any(result.get('stage') != 'done' or result.get('variant') != variant or
                        result.get('error') for result in results):
                     raise ValueError(f'Invalid helper result: {results}')
-                stop_when_idle(control)
-                active = False
+                if not plan:
+                    stop_when_idle(control)
+                    active = False
                 raw = (SYSFS / 'dma_profile').read_text()
                 label = f'r{rnd}-p{position}-{placement or variant}'
                 if plan:

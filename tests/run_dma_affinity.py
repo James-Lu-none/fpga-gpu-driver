@@ -202,6 +202,10 @@ def main():
         # No V2 in this experiment; omit mutex scheduler probes to reduce observer effect.
         start=source.index('// Linux 6.8 mutex slow path')
         source=source[:start]+source[source.index('END\n',start):]
+        start=source.index('    // Only track a task')
+        stop=source.index('    @marks = count();',start)
+        source=source[:start]+source[stop:]
+        source=source.replace('    clear(@lock_request);\n','').replace('    clear(@lock_schedule_enter);\n','')
         optional={'power:cpu_idle':'printf("D %llu %llu %llu\\n", nsecs, (uint64)args->cpu_id, (uint64)args->state);',
                   'power:cpu_frequency':'printf("F %llu %llu %llu\\n", nsecs, (uint64)args->cpu_id, (uint64)args->state);',
                   'irq_vectors:call_function_single_entry':'printf("J %llu %llu 1\\n", nsecs, (uint64)cpu);',
