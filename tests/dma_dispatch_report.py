@@ -17,6 +17,7 @@ COMMON = ('prepare_begin','prepared','lock_begin','acquired','start','irq','resu
 ASYNC = ('enqueue','dequeue','publish')
 V2_STAGES = ('irq_to_wake','executor_runqueue','executor_resume','retire',
              'unlock_to_next_wake','next_runqueue','next_lock_acquire','program')
+V2_MUTEX_SPLIT_STAGES = ('next_scheduler_resume','next_mutex_retry_to_acquired')
 V3_STAGES = ('irq_to_wake','executor_runqueue','executor_resume','retire',
              'unlock_to_publish','publish_to_dequeue',
              'dequeue_to_lock','lock_acquire','program')
@@ -26,6 +27,7 @@ def read_events(path):
     requests = {}
     switches, wakes = defaultdict(list), defaultdict(list)
     counts, declared = Counter(), {}
+    lock_schedules = defaultdict(list)
     for line in path.read_text().splitlines():
         fields=line.split()
         if not fields:
@@ -54,19 +56,29 @@ def read_events(path):
             else:
                 ts,tid=values
                 wakes[tid].append(ts)
+        elif kind=='L':
+            if len(fields)!=5:
+                raise ValueError(f'Malformed mutex scheduling event: {line}')
+            ts,pid,rid,entered=map(int,fields[1:])
+            if not (0<entered<=ts and pid>0 and rid>0):
+                raise ValueError(f'Invalid mutex scheduling event: {line}')
+            counts[kind]+=1
+            lock_schedules[pid,rid].append((entered,ts))
         else:
-            m=re.fullmatch(r'@(marks|switches|wakes):\s*(\d+)',line.strip())
+            m=re.fullmatch(r'@(marks|switches|wakes|lock_schedule_returns):\s*(\d+)',line.strip())
             if m:
-                declared[{'marks':'M','switches':'S','wakes':'W'}[m[1]]]=int(m[2])
+                declared[{'marks':'M','switches':'S','wakes':'W','lock_schedule_returns':'L'}[m[1]]]=int(m[2])
             elif re.search(r'\blost\b|\bdropped\b|\bERROR\b',line,re.I):
                 raise ValueError(f'BPF trace error/loss: {line}')
     if not all(counts[k] and counts[k]==declared.get(k) for k in ('M','S','W')):
         raise ValueError(f'Event count mismatch: observed={counts}, kernel={declared}')
+    if counts['L']!=declared.get('L',0):
+        raise ValueError(f'Mutex schedule return event count mismatch: observed={counts}, kernel={declared}')
     for events in switches.values():
         events.sort()
     for events in wakes.values():
         events.sort()
-    return requests,switches,wakes,dict(counts)
+    return requests,switches,wakes,dict(counts),dict(lock_schedules)
 
 
 def t(req,name):
@@ -108,10 +120,11 @@ def validate_request(req,variant):
 
 
 class Scheduler:
-    def __init__(self,switches,wakes):
+    def __init__(self,switches,wakes,lock_schedules=None):
         self.events=switches
         self.times={k:[e[0] for e in v] for k,v in switches.items()}
         self.wakes=wakes
+        self.lock_schedules=lock_schedules or {}
 
     def wake_chain(self,pid,begin,end):
         """Only accept a sleeping task at begin with an observed wake and switch-in.
@@ -139,7 +152,28 @@ class Scheduler:
         return None
 
 
-def gap(a,b,variant,sched):
+    def mutex_resume_boundary(self,pid,rid,chain,lock_begin,acquired):
+        """Match the same sleep call, not another scheduler invocation.
+
+        Reject ambiguous/reblocked chains rather than inventing a split.
+        The return is a scheduler-wrapper boundary, not the exact atomic
+        ownership transfer. The remaining interval includes the mutex retry,
+        slow-path cleanup, function returns and the driver acquired marker.
+        """
+        events=self.events.get(pid,[])
+        times=self.times.get(pid,[])
+        lo=bisect.bisect_right(times,chain['run'])
+        hi=bisect.bisect_left(times,acquired)
+        if any(not e[1] for e in events[lo:hi]):
+            return None
+        matches=[(entered,returned) for entered,returned in self.lock_schedules.get((pid,rid),[])
+                 if lock_begin<=entered<=chain['sleep_out']<chain['wake']<=chain['run']<=returned<=acquired]
+        if len(matches)!=1:
+            return None
+        return matches[0][1]
+
+
+def gap(a,b,variant,sched,next_id=None):
     start,end=t(a,'irq'),t(b,'start')
     if end<start:
         raise ValueError('Overlapping single-channel starts/IRQ')
@@ -153,7 +187,7 @@ def gap(a,b,variant,sched):
              irq_to_resume_ns=t(a,'resume')-start,
              retire_ns=t(a,'unlock_begin')-t(a,'resume'),
              unlock_to_acquire_ns=t(b,'acquired')-t(a,'unlock_begin'),
-             program_ns=end-t(b,'acquired'))
+             program_ns=end-t(b,'acquired'),mutex_split_resolved=False)
     if min(row[k] for k in ('irq_to_resume_ns','retire_ns','unlock_to_acquire_ns','program_ns'))<0:
         raise ValueError('Invalid coarse gap order')
     if not eligible:
@@ -180,6 +214,20 @@ def gap(a,b,variant,sched):
         raise ValueError('Non-additive decomposition')
     row.update(detailed=True,**{k+'_ns':v for k,v in segments.items()})
     detail.update(bounds_ns=bounds,segments_ns=segments)
+    if variant=='v2' and next_id is not None:
+        boundary=sched.mutex_resume_boundary(bp,next_id,second,t(b,'lock_begin'),t(b,'acquired'))
+        if boundary is not None:
+            resume=boundary-second['run']
+            retry=t(b,'acquired')-boundary
+            if resume+retry!=row['next_lock_acquire_ns']:
+                raise ValueError('Non-additive mutex resume split')
+            row.update(mutex_split_resolved=True,
+                       next_scheduler_return_ns=boundary,
+                       next_scheduler_resume_ns=resume,
+                       next_mutex_retry_to_acquired_ns=retry)
+            detail['mutex_split']=dict(scheduler_return_ns=boundary,
+                                       scheduler_resume_ns=resume,
+                                       mutex_retry_to_acquired_ns=retry)
     return row,detail
 
 
@@ -290,8 +338,10 @@ def representative_svg(path,variant,item):
 
 
 def analyze(root):
-    requests,switches,wakes,counts=read_events(root/'events.txt')
-    sched=Scheduler(switches,wakes)
+    requests,switches,wakes,counts,lock_schedules=read_events(root/'events.txt')
+    if not counts.get('L'):
+        raise ValueError('No mutex schedule return events: check probe attachment')
+    sched=Scheduler(switches,wakes,lock_schedules)
     with (root/'traced'/'dma-reuse-runs.csv').open() as f:
         phases=list(csv.DictReader(f))
     if not phases:
@@ -324,7 +374,7 @@ def analyze(root):
         items.sort(key=lambda x:t(x[1],'start'))
         rows=[]
         for (aid,a),(bid,b) in zip(items,items[1:]):
-            row,detail=gap(a,b,v,sched)
+            row,detail=gap(a,b,v,sched,next_id=bid)
             row.update(phase=phase,variant=v,prev_id=aid,next_id=bid)
             rows.append(row)
             if detail:
@@ -334,7 +384,7 @@ def analyze(root):
         eligible=sum(r['eligible'] for r in rows)
         detailed=sum(r['detailed'] for r in rows)
         phase_rows.append(dict(phase=phase,variant=v,requests=len(items),gaps=len(rows),
-            eligible=eligible,detailed=detailed,wall_ms=float(p['wall_ms']),
+            eligible=eligible,detailed=detailed,mutex_split_resolved=sum(r['mutex_split_resolved'] for r in rows),wall_ms=float(p['wall_ms']),
             total_gap_ms=sum(r['gap_ns'] for r in rows)/1e6,
             mean_gap_us=statistics.mean(r['gap_ns'] for r in rows)/1000))
     summaries=[]
@@ -351,8 +401,28 @@ def analyze(root):
         for key in (V2_STAGES if v=='v2' else V3_STAGES):
             summaries.append(dict(variant=v,subset='resolved_additive',stage=key,
                                   **describe([r[key+'_ns'] for r in resolved])))
-        median=statistics.median(x['gap_ns'] for x in candidates[v])
-        reps[v]=min(candidates[v],key=lambda x:abs(x['gap_ns']-median))
+        pool=candidates[v]
+        if v=='v2':
+            split_rows=[r for r in resolved if r['mutex_split_resolved']]
+            if not split_rows:
+                raise ValueError('No unambiguous V2 mutex resume splits; inspect raw events')
+            for key in ('gap','next_lock_acquire',*V2_MUTEX_SPLIT_STAGES):
+                summaries.append(dict(variant=v,subset='resolved_mutex_split',stage=key,
+                                      **describe([r[key+'_ns'] for r in split_rows])))
+            pool=[x for x in pool if 'mutex_split' in x['detail']]
+        median=statistics.median(x['gap_ns'] for x in pool)
+        reps[v]=min(pool,key=lambda x:abs(x['gap_ns']-median))
+        if v=='v2':
+            detail=reps[v]['detail']
+            split=detail['mutex_split']
+            idx=list(detail['segments_ns']).index('next_lock_acquire')
+            detail['bounds_ns'].insert(idx+1,split['scheduler_return_ns'])
+            pairs=list(detail['segments_ns'].items())
+            pairs[idx:idx+1]=[(V2_MUTEX_SPLIT_STAGES[0],split['scheduler_resume_ns']),
+                             (V2_MUTEX_SPLIT_STAGES[1],split['mutex_retry_to_acquired_ns'])]
+            detail['segments_ns']=dict(pairs)
+            if sum(detail['segments_ns'].values())!=reps[v]['gap_ns']:
+                raise ValueError('Non-additive representative mutex split')
         representative_svg(root/f'{v}-timeline.svg',v,reps[v])
     write_csv(root/'dispatch-requests.csv',request_rows)
     write_csv(root/'dispatch-gaps.csv',all_rows)
@@ -380,6 +450,17 @@ def analyze(root):
         for r in summaries:
             if r['variant']==v and r['subset']=='resolved_additive':
                 lines.append(f'| {r["stage"]} | {r["mean_us"]:.3f} | {r["median_us"]:.3f} | {r["p95_us"]:.3f} |')
+    v2_resolved=[r for r in all_rows if r['variant']=='v2' and r['detailed']]
+    split_rows=[r for r in v2_resolved if r['mutex_split_resolved']]
+    lines+=['','## V2: scheduler resume versus mutex retry','',
+            f'Unambiguous scheduler-return split: {len(split_rows)}/{len(v2_resolved)} detailed V2 gaps.',
+            'Resume = matched sched_switch-in to schedule_preempt_disabled() return.',
+            'Mutex retry = scheduler-wrapper return to driver lock-acquired marker (includes mutex slow-path retry/cleanup and return; not exact ownership-transfer timestamp).',
+            'Rows without a unique matching sleep/return or with another switch-out before acquisition are excluded only from this split.',
+            '', '| Stage | N | Mean us | Median us | P95 us |','|---|---:|---:|---:|---:|']
+    for row in summaries:
+        if row['subset']=='resolved_mutex_split':
+            lines.append(f'| {row["stage"]} | {row["n"]} | {row["mean_us"]:.3f} | {row["median_us"]:.3f} | {row["p95_us"]:.3f} |')
     lines+=['','## Release outside the dispatch path','', '| Variant | Mean release us | Mean release overlap next DMA us | Pairs with overlap |', '|---|---:|---:|---:|']
     for v in ('v2','v3d1'):
         group=[x for x in all_rows if x['variant']==v]

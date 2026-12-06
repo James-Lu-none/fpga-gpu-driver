@@ -60,10 +60,15 @@ def main():
     listing=subprocess.run([bpf,'-l','kprobe:fpgagpu_dispatch_mark'],capture_output=True,text=True,check=True)
     if 'fpgagpu_dispatch_mark' not in listing.stdout:
         raise RuntimeError('Stable marker is not attachable: '+listing.stdout)
+    for probe in ('kprobe:schedule_preempt_disabled','kretprobe:schedule_preempt_disabled'):
+        listing=subprocess.run([bpf,'-l',probe],capture_output=True,text=True,check=True)
+        if 'schedule_preempt_disabled' not in listing.stdout:
+            raise RuntimeError(f'Mutex scheduler probe is not attachable: {probe}: {listing.stdout}')
     version=subprocess.run([bpf,'--version'],capture_output=True,text=True,check=True).stdout.strip()
     policies=policy_settings()
     (root/'metadata.json').write_text(json.dumps(dict(settings=actual,bpftrace=version,policies=policies,
         scope='one usable H2C engine, two ABBA rounds per mode, 16 persistent helpers',
+        mutex_resume_boundary='matched schedule_preempt_disabled kretprobe; only during KMD engine lock acquisition',
         clock='bpftrace nsecs / CLOCK_MONOTONIC',baseline='PMON active; markers disabled; separate buffer allocation from traced run'),
         indent=2)+'\n')
     common=[sys.executable,'-u',str(here/'run_dma_reuse.py'),'--rounds','2','--processes','16','--output']

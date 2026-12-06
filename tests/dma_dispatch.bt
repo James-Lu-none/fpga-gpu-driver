@@ -8,6 +8,15 @@ kprobe:fpgagpu_dispatch_mark
         @tracked[(uint64)tid] = 1;
     }
     $now = nsecs;
+    // Only track a task while its engine mutex acquisition is in flight.
+    // Request IDs and entry timestamps disambiguate repeated acquisitions.
+    if ($stage == 5) {
+        @lock_request[(uint64)tid] = (uint64)arg2;
+    }
+    if ($stage == 6) {
+        delete(@lock_request[(uint64)tid]);
+        delete(@lock_schedule_enter[(uint64)tid]);
+    }
     @marks = count();
     printf("M %llu %llu %llu %llu %llu\n", $now, $stage,
            (uint64)arg1, (uint64)arg2, (uint64)tid);
@@ -45,7 +54,28 @@ tracepoint:sched:sched_waking
     printf("K %llu %llu %llu %llu\n", nsecs, (uint64)args->pid,
            (uint64)cpu, (uint64)args->target_cpu);
 }
+// Linux 6.8 mutex slow path sleeps in schedule_preempt_disabled(), then
+// retries the mutex on return. Correlate a complete call to the actual
+// sleeping sched_switch-out and matched switch-in offline; a return alone
+// is not enough to identify the resumed mutex wait.
+kprobe:schedule_preempt_disabled
+/@lock_request[(uint64)tid]/
+{
+    @lock_schedule_enter[(uint64)tid] = nsecs;
+    @lock_schedule_entries = count();
+}
+kretprobe:schedule_preempt_disabled
+/@lock_request[(uint64)tid] && @lock_schedule_enter[(uint64)tid]/
+{
+    $now = nsecs;
+    @lock_schedule_returns = count();
+    printf("L %llu %llu %llu %llu\n", $now, (uint64)tid,
+           @lock_request[(uint64)tid], @lock_schedule_enter[(uint64)tid]);
+    delete(@lock_schedule_enter[(uint64)tid]);
+}
 END
 {
     clear(@tracked);
+    clear(@lock_request);
+    clear(@lock_schedule_enter);
 }
