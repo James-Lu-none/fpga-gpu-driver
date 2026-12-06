@@ -28,6 +28,16 @@ class DispatchHistogramTest(unittest.TestCase):
             self.assertEqual(sum(count for _, _, count in histogram['bins']), 222)
             self.assertEqual(histogram['overflow'], 5)
 
+    def test_percentile_in_overflow_is_unknown(self):
+        self.assertIsNone(percentile([(0, 500, 4)], .5, overflow=6))
+
+    def test_v1_prepare_map_is_stage_12(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory) / 'hist.txt'
+            raw.write_text('@prepare_ns:\n[200000, 202000) 3 |@@@|\n')
+            histograms, _ = parse(raw)
+            self.assertEqual(histograms['stage', 12]['bins'], [(200000, 202000, 3)])
+
     def test_report_requires_every_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

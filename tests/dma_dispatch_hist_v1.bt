@@ -1,5 +1,6 @@
 // V1 coarse-lock dispatch-gap aggregation. No per-event output is emitted.
-// Stage lhist: 0..128 us in 0.5 us bins. Gap lhist: 0..512 us in 1 us bins.
+// Most stage lhist: 0..128 us in 0.5 us bins. Prepare (stage 12):
+// 0..1024 us in 2 us bins. Gap lhist: 0..512 us in 1 us bins.
 // This script requires the coarse-lock marker coverage in the current driver.
 
 BEGIN
@@ -83,7 +84,7 @@ kprobe:fpgagpu_dispatch_mark
             @stage_ns[9] = lhist($d9, 0, 128000, 500);
             @stage_ns[10] = lhist($d10, 0, 128000, 500);
             @stage_ns[11] = lhist($d11, 0, 128000, 500);
-            @stage_ns[12] = lhist($d12, 0, 128000, 500);
+            @prepare_ns = lhist($d12, 0, 1024000, 2000);
             @stage_ns[13] = lhist($d13, 0, 128000, 500);
             @gap_ns = lhist($now - @b0[$gap], 0, 512000, 1000);
             @complete = count();

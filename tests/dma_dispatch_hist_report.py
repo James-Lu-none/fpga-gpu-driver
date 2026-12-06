@@ -30,7 +30,7 @@ STAGES = {
     ),
 }
 
-HEADER = re.compile(r'^@(stage_ns\[(\d+)\]|gap_ns):\s*$')
+HEADER = re.compile(r'^@(stage_ns\[(\d+)\]|gap_ns|prepare_ns):\s*$')
 SCALAR = re.compile(r'^@(complete|incomplete|unresolved):\s*(\d+)\s*$')
 NUMBER = r'-?\d+(?:\.\d+)?[KMG]?'
 FINITE = re.compile(rf'^\s*\[\s*({NUMBER}),\s*({NUMBER})\)\s+({NUMBER})\b')
@@ -57,7 +57,10 @@ def parse(path):
         line = raw.strip()
         header = HEADER.match(line)
         if header:
-            current = ('stage', int(header[2])) if header[2] else ('gap', 0)
+            if header[1] == 'prepare_ns':
+                current = ('stage', 12)
+            else:
+                current = ('stage', int(header[2])) if header[2] else ('gap', 0)
             histograms.setdefault(current, dict(bins=[], underflow=0, overflow=0))
             continue
         scalar = SCALAR.match(line)
@@ -111,14 +114,15 @@ def summarize(key, histogram, name):
     mean = sum(value * count for value, count in midpoints) / finite if finite else None
     variance = (sum((value - mean) ** 2 * count for value, count in midpoints) / finite
                 if finite else None)
+    to_us = lambda value: value / 1000 if value is not None else None
     return dict(kind=key[0], stage=key[1] or '', name=name, samples=total,
                 finite_samples=finite, underflow=under, overflow=over,
                 approximate=bool(under or over),
                 mean_us=mean / 1000 if mean is not None else None,
-                median_us=(percentile(bins, .5, under, over) / 1000 if finite else None),
+                median_us=to_us(percentile(bins, .5, under, over)),
                 stddev_us=(math.sqrt(variance) / 1000 if variance is not None else None),
-                p95_us=(percentile(bins, .95, under, over) / 1000 if finite else None),
-                p99_us=(percentile(bins, .99, under, over) / 1000 if finite else None),
+                p95_us=to_us(percentile(bins, .95, under, over)),
+                p99_us=to_us(percentile(bins, .99, under, over)),
                 min_bucket_us=(min((lo for lo, _, count in bins if count), default=None) / 1000
                                if finite else None),
                 max_bucket_us=(max((hi for _, hi, count in bins if count), default=None) / 1000
@@ -147,9 +151,11 @@ def report(variant, raw, output):
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    payload = dict(variant=variant, bucket=dict(stage_min_ns=0, stage_max_ns=128000,
-                   stage_step_ns=500, gap_min_ns=0, gap_max_ns=512000,
-                   gap_step_ns=1000), counters=scalars, stages=rows)
+    bucket = dict(stage_min_ns=0, stage_max_ns=128000, stage_step_ns=500,
+                  gap_min_ns=0, gap_max_ns=512000, gap_step_ns=1000)
+    if variant == 'v1':
+        bucket['prepare'] = dict(min_ns=0, max_ns=1024000, step_ns=2000)
+    payload = dict(variant=variant, bucket=bucket, counters=scalars, stages=rows)
     (output / 'dispatch-stage-summary.json').write_text(json.dumps(payload, indent=2) + '\n')
     lines = [f'# {variant.upper()} dispatch-stage latency distribution', '',
              'Statistics are estimated from linear-histogram buckets. Mean and standard deviation use bucket midpoints.',

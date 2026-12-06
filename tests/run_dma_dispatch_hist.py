@@ -56,9 +56,12 @@ def main():
     raw = root / 'histograms.txt'
     child = [sys.executable, str(Path(__file__).resolve()), '--child',
              str(args.repetitions), *command]
+    stage_bucket = dict(min=0, max=128000, step=500)
+    if args.variant == 'v1':
+        stage_bucket['prepare'] = dict(min=0, max=1024000, step=2000)
     metadata = dict(variant=args.variant, repetitions=args.repetitions, command=command,
                     settings=actual, script=script.name,
-                    stage_bucket_ns=dict(min=0, max=128000, step=500),
+                    stage_bucket_ns=stage_bucket,
                     gap_bucket_ns=dict(min=0, max=512000, step=1000),
                     bpftrace=subprocess.run([bpftrace, '--version'], capture_output=True,
                                             text=True, check=True).stdout.strip())

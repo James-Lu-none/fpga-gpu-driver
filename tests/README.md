@@ -148,7 +148,9 @@ emit per-event `printf` records. A stage sample is committed only when every
 boundary in the same IRQ-to-next-MMIO dispatch gap was observed, so every stage
 histogram uses the same complete-gap population.
 
-Stage histograms cover 0 through 128 us in 0.5 us buckets. This range is based
+Stage histograms cover 0 through 128 us in 0.5 us buckets. V1 prepare uses a
+separate 0 through 1024 us histogram with 2 us buckets because DUT data places
+more than half of that stage above 128 us. The default range is based
 on the existing representative dispatch data (individual stages up to about 57
 us) and leaves more than 2x headroom. Dispatch-gap histograms cover 0 through
 512 us in 1 us buckets. Both retain explicit overflow counts. The report uses
