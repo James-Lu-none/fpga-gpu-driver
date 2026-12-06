@@ -18,7 +18,7 @@ ASYNC = ('enqueue','dequeue','publish')
 V2_STAGES = ('irq_to_wake','executor_runqueue','executor_resume','retire',
              'unlock_to_next_wake','next_runqueue','next_lock_acquire','program')
 V3_STAGES = ('irq_to_wake','executor_runqueue','executor_resume','retire',
-             'unlock_to_release','release','release_to_publish','publish_to_dequeue',
+             'unlock_to_publish','publish_to_dequeue',
              'dequeue_to_lock','lock_acquire','program')
 
 
@@ -88,16 +88,18 @@ def validate_request(req,variant):
     path=['prepare_begin','prepared']
     if variant=='v3d1':
         path+=['enqueue','dequeue']
-    path+=['lock_begin','acquired','start','irq','resume','unlock_begin','release_begin','release_end']
+    path+=['lock_begin','acquired','start','irq','resume','unlock_begin']
     if variant=='v3d1':
         path+=['publish']
+    path+=['release_begin','release_end']
     if not ordered([t(req,k) for k in path]):
         raise ValueError('Non-monotonic request lifecycle')
-    if len({tid(req,k) for k in ('lock_begin','acquired','start','resume','unlock_begin',
-                                'release_begin','release_end')})!=1:
+    if len({tid(req,k) for k in ('lock_begin','acquired','start','resume','unlock_begin')})!=1:
         raise ValueError('Executor changed within one request')
     if tid(req,'prepare_begin')!=tid(req,'prepared'):
         raise ValueError('Preparation changed caller')
+    if len({tid(req,k) for k in ('prepared','release_begin','release_end')})!=1:
+        raise ValueError('Benchmark caller must perform release')
     if variant=='v2' and tid(req,'prepared')!=tid(req,'start'):
         raise ValueError('V2 caller is not executor')
     if variant=='v3d1' and (tid(req,'enqueue')!=tid(req,'prepared') or
@@ -146,6 +148,8 @@ def gap(a,b,variant,sched):
     eligible=(ap!=bp and t(b,'lock_begin')<=start) if variant=='v2' else (
         ap==bp and t(b,'enqueue')<=start)
     row=dict(gap_ns=end-start,eligible=eligible,detailed=False,prev_tid=ap,next_tid=bp,
+             release_ns=t(a,'release_end')-t(a,'release_begin'),
+             release_overlap_next_dma_ns=max(0,min(t(a,'release_end'),t(b,'irq'))-max(t(a,'release_begin'),t(b,'start'))),
              irq_to_resume_ns=t(a,'resume')-start,
              retire_ns=t(a,'unlock_begin')-t(a,'resume'),
              unlock_to_acquire_ns=t(b,'acquired')-t(a,'unlock_begin'),
@@ -167,8 +171,7 @@ def gap(a,b,variant,sched):
         names=V2_STAGES
         detail['next_caller']=second
     else:
-        bounds += [t(a,'release_begin'),t(a,'release_end'),t(a,'publish'),
-                   t(b,'dequeue'),t(b,'lock_begin'),t(b,'acquired'),end]
+        bounds += [t(a,'publish'),t(b,'dequeue'),t(b,'lock_begin'),t(b,'acquired'),end]
         names=V3_STAGES
     if len(bounds)!=len(names)+1 or not ordered(bounds):
         return row,None
@@ -232,6 +235,8 @@ def representative_svg(path,variant,item):
             bar(y,t(req,'release_begin'),t(req,'release_end'),'Release','cpu')
         else:
             bar(y,t(req,'prepared'),t(req,'enqueue'),'Publish queue','cpu')
+            bar(y,t(req,'publish'),t(req,'release_begin'),'Caller wake / reap','wait')
+            bar(y,t(req,'release_begin'),t(req,'release_end'),'Release','cpu')
     if variant=='v3d1':
         text(30,191,'FIFO / worker')
         for req in (a,b):
@@ -241,7 +246,7 @@ def representative_svg(path,variant,item):
             bar(217,t(req,'dequeue'),t(req,'start'),'Dispatch','cpu')
             bar(217,t(req,'start'),t(req,'irq'),'Start to IRQ','wait')
             bar(217,t(req,'irq'),t(req,'resume'),'Resume','gap')
-            bar(217,t(req,'resume'),t(req,'publish'),'Retire / release','cpu')
+            bar(217,t(req,'resume'),t(req,'publish'),'Retire / signal done','cpu')
     text(30,277,'Engine proxy')
     bar(260,t(a,'start'),t(a,'irq'),'A: MMIO to IRQ','engine')
     bar(260,t(a,'irq'),t(b,'start'),'Dispatch gap','gap')
@@ -341,7 +346,7 @@ def analyze(root):
         if not resolved:
             raise ValueError(f'{v}: no fully resolved backlogged gaps; inspect raw events')
         for name,group in (('all',subset),('backlogged',elig),('resolved',resolved)):
-            for key in ('gap_ns','irq_to_resume_ns','retire_ns','unlock_to_acquire_ns','program_ns'):
+            for key in ('gap_ns','irq_to_resume_ns','retire_ns','unlock_to_acquire_ns','program_ns','release_ns','release_overlap_next_dma_ns'):
                 summaries.append(dict(variant=v,subset=name,stage=key[:-3],**describe([r[key] for r in group])))
         for key in (V2_STAGES if v=='v2' else V3_STAGES):
             summaries.append(dict(variant=v,subset='resolved_additive',stage=key,
@@ -362,6 +367,7 @@ def analyze(root):
            'All gaps include first/last phase boundary exclusions. Backlogged: V2 different callers with B lock attempt before A IRQ; V3 same worker with B enqueued before A IRQ.',
            'Resolved subset additionally requires observed sleeping-task wake and switch-in chains. No inferred or zero-filled missing stages.',
            'Only means of additive stages on the same resolved subset sum to mean gap; marginal percentiles do not add.',
+           'Final V3: WAIT caller releases DMA resources after worker signals done. Release is NOT an additive worker-gap stage; release overlap is intersection with next MMIO-start-to-IRQ span.',
            '', '| Variant | All gaps | Backlogged | Resolved | Mean all gap us | Mean resolved gap us | Representative gap us |',
            '|---|---:|---:|---:|---:|---:|---:|']
     for v in ('v2','v3d1'):
@@ -374,6 +380,10 @@ def analyze(root):
         for r in summaries:
             if r['variant']==v and r['subset']=='resolved_additive':
                 lines.append(f'| {r["stage"]} | {r["mean_us"]:.3f} | {r["median_us"]:.3f} | {r["p95_us"]:.3f} |')
+    lines+=['','## Release outside the dispatch path','', '| Variant | Mean release us | Mean release overlap next DMA us | Pairs with overlap |', '|---|---:|---:|---:|']
+    for v in ('v2','v3d1'):
+        group=[x for x in all_rows if x['variant']==v]
+        lines.append(f'| {v} | {statistics.mean(x["release_ns"] for x in group)/1000:.3f} | {statistics.mean(x["release_overlap_next_dma_ns"] for x in group)/1000:.3f} | {sum(x["release_overlap_next_dma_ns"]>0 for x in group)}/{len(group)} |')
     lines+=['','SVGs show real individual pairs nearest the resolved median gap, not marginal medians or exact FPGA timestamps.',
             'Compare traced versus marker-disabled PMON runs separately; probes perturb scheduling, and selected subsets need not represent all gaps.']
     (root/'dma-dispatch-summary.md').write_text('\n'.join(lines)+'\n')

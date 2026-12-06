@@ -624,6 +624,12 @@ int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req
 	return ret;
 }
 
+/* Executor only, before transferring ownership; io_sem excludes removal. */
+bool fpgagpu_dma_request_active(const struct fpgagpu_dma_request *req)
+{
+	return req->active;
+}
+
 void fpgagpu_dma_release(struct fpgagpu_dma_request *req)
 {
 	/* A faulted engine owns its still-active request; never free it here. */

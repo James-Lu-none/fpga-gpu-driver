@@ -13,6 +13,7 @@ MODULE_PARM_DESC(dma_worker_yield_each, "Force async DMA worker to schedule afte
 struct fpgagpu_dma_job {
 	struct list_head pending_node;
 	struct list_head context_node;
+	struct list_head cleanup_node; /* completed DMA resources awaiting WAIT/close */
 	struct fpgagpu_context *ctx;
 	struct fpgagpu_dev *dev;
 	struct fpgagpu_dma_request *request;
@@ -49,8 +50,60 @@ static void job_uncharge(struct fpgagpu_dma_job *job)
 		fpgagpu_memory_change(ctx->dev, MEM_RESERVED, -(s64)job->charged_bytes);
 }
 
+/* io_sem protects DMA API teardown. dma_queue_lock serializes only detachment;
+ * expensive cleanup runs outside the shared metadata lock. */
+static struct fpgagpu_dma_request *job_detach_request(struct fpgagpu_dma_job *job)
+{
+	struct fpgagpu_dma_request *req = job->request;
+
+	lockdep_assert_held(&job->dev->dma_queue_lock);
+	if (req) {
+		list_del_init(&job->cleanup_node);
+		job->request = NULL;
+	}
+	return req;
+}
+
+static void job_cleanup(struct fpgagpu_dma_job *job)
+{
+	struct fpgagpu_dev *dev = job->dev;
+	struct fpgagpu_dma_request *req;
+
+	/* Never hold this read lock while waiting for worker completion. */
+	down_read(&dev->io_sem);
+	mutex_lock(&dev->dma_queue_lock);
+	req = job_detach_request(job);
+	mutex_unlock(&dev->dma_queue_lock);
+	if (req)
+		fpgagpu_dma_release(req);
+	up_read(&dev->io_sem);
+}
+
+/* Workers have drained; removal owns io_sem for writing. Release mappings
+ * before PCI/DMA teardown, but preserve old-fd result records. */
+void fpgagpu_dma_cleanup_completed(struct fpgagpu_dev *dev)
+{
+	struct fpgagpu_dma_job *job;
+	struct fpgagpu_dma_request *req;
+
+	lockdep_assert_held_write(&dev->io_sem);
+	for (;;) {
+		mutex_lock(&dev->dma_queue_lock);
+		if (list_empty(&dev->dma_cleanup_list)) {
+			mutex_unlock(&dev->dma_queue_lock);
+			break;
+		}
+		job = list_first_entry(&dev->dma_cleanup_list,
+				       struct fpgagpu_dma_job, cleanup_node);
+		req = job_detach_request(job);
+		mutex_unlock(&dev->dma_queue_lock);
+		fpgagpu_dma_release(req);
+	}
+}
+
 static void job_retire(struct fpgagpu_dma_job *job)
 {
+	WARN_ON_ONCE(job->request || !list_empty(&job->cleanup_node));
 	if (job->result_counted)
 		fpgagpu_memory_change(job->ctx->dev, MEM_RESULTS, -1);
 	list_del_init(&job->context_node);
@@ -98,11 +151,19 @@ static void channel_work(struct work_struct *work)
 			job->status = -ECANCELED;
 		else
 			job->status = fpgagpu_dma_execute(dev, job->request);
-		fpgagpu_dma_release(job->request);
-		job->request = NULL;
+		/* A failed drain transfers ownership to engine quarantine, not WAIT.
+		 * Otherwise retain private resources on the completed job until
+		 * WAIT/close (or remove). Publish only after ownership is settled. */
+		if (fpgagpu_dma_request_active(job->request))
+			job->request = NULL;
+		else {
+			mutex_lock(&dev->dma_queue_lock);
+			list_add_tail(&job->cleanup_node, &dev->dma_cleanup_list);
+			mutex_unlock(&dev->dma_queue_lock);
+		}
 		up_read(&dev->io_sem);
 
-		/* Publish only after stop/drain and resource cleanup; wakes all WAITers. */
+		/* Hardware is retired (or quarantined); WAIT cleans up before returning. */
 		if (job->memory_profiled) {
 			fpgagpu_memory_change(dev, MEM_RESULTS, 1);
 			job->result_counted = true;
@@ -120,6 +181,7 @@ int fpgagpu_dma_queue_init(struct fpgagpu_dev *dev)
 	unsigned int i;
 
 	mutex_init(&dev->dma_queue_lock);
+	INIT_LIST_HEAD(&dev->dma_cleanup_list);
 	dev->dma_wq = alloc_workqueue("fpgagpu-%s", WQ_UNBOUND | WQ_MEM_RECLAIM,
 				    dev->dma_usable_channels[0] + dev->dma_usable_channels[1], pci_name(dev->pci_dev));
 	if (!dev->dma_wq)
@@ -168,6 +230,7 @@ void fpgagpu_dma_context_close(struct fpgagpu_context *ctx)
 		job = list_first_entry(&ctx->dma_requests,
 				       struct fpgagpu_dma_job, context_node);
 		wait_for_completion(&job->done);
+		job_cleanup(job);
 		mutex_lock(&dev->dma_queue_lock);
 		job_retire(job);
 		mutex_unlock(&dev->dma_queue_lock);
@@ -209,6 +272,7 @@ int fpgagpu_dma_submit(struct fpgagpu_context *ctx, void __user *arg)
 	init_completion(&job->done);
 	INIT_LIST_HEAD(&job->pending_node);
 	INIT_LIST_HEAD(&job->context_node);
+	INIT_LIST_HEAD(&job->cleanup_node);
 	if (mutex_lock_interruptible(&dev->dma_queue_lock)) {
 		ret = -ERESTARTSYS;
 		goto out_free;
@@ -303,7 +367,10 @@ int fpgagpu_dma_wait(struct fpgagpu_context *ctx, void __user *arg)
 	if (ret)
 		goto out_put;
 
-	/* Reserve one reaper, but never hold the shared metadata lock during usercopy. */
+	/* Unique reaper releases DMA resources before exposing the result.
+	 * Copyout failure preserves status for retry, not already freed resources.
+	 * Removal may have cleaned first; detachment makes cleanup idempotent. */
+	job_cleanup(job);
 	result.status = job->status;
 	if (copy_to_user(arg, &result, sizeof(result)))
 		ret = -EFAULT;

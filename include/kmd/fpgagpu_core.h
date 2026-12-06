@@ -182,6 +182,7 @@ struct fpgagpu_dev {
     /* Short metadata lock; never held across pinning, MMIO, waiting or usercopy. */
     struct mutex dma_queue_lock;
     struct workqueue_struct *dma_wq;
+    struct list_head dma_cleanup_list; /* retired requests, protected by dma_queue_lock */
     unsigned int async_jobs;
     u64 async_reserved_bytes;
     unsigned int profile_features; /* selectable while profiling is stopped */
@@ -209,7 +210,9 @@ int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
                        const struct fpgagpu_dma_param *param, bool longterm,
                        struct fpgagpu_dma_request **result);
 int fpgagpu_dma_execute(struct fpgagpu_dev *dev, struct fpgagpu_dma_request *req);
+bool fpgagpu_dma_request_active(const struct fpgagpu_dma_request *req);
 void fpgagpu_dma_release(struct fpgagpu_dma_request *req);
+void fpgagpu_dma_cleanup_completed(struct fpgagpu_dev *dev);
 int fpgagpu_dma_queue_init(struct fpgagpu_dev *dev);
 void fpgagpu_dma_queue_shutdown(struct fpgagpu_dev *dev);
 void fpgagpu_dma_context_init(struct fpgagpu_context *ctx);

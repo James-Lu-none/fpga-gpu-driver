@@ -407,6 +407,7 @@ static void fpgagpu_remove(struct pci_dev *pdev)
 	up_write(&dev->io_sem);
 	fpgagpu_dma_queue_shutdown(dev);
 	down_write(&dev->io_sem);
+	fpgagpu_dma_cleanup_completed(dev);
 	fpgagpu_profile_shutdown(dev);
 	fpgagpu_irq_disable(dev);
 	/* Masking prevents new device events; synchronize_irq waits for running ISRs. */

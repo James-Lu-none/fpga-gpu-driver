@@ -10,8 +10,8 @@ def req(**kw):
 
 class DispatchTest(unittest.TestCase):
     def test_v2_additive(self):
-        a=req(start=10,irq=100,resume=130,unlock_begin=150)
-        b=req(lock_begin=(50,22),acquired=(185,22),start=(200,22))
+        a=req(start=10,irq=100,resume=130,unlock_begin=150,release_begin=151,release_end=170)
+        b=req(lock_begin=(50,22),acquired=(185,22),start=(200,22),irq=(300,22))
         sched=Scheduler({11:[(20,False,2),(120,True,0)],22:[(60,False,2),(180,True,0)]},
                         {11:[110],22:[160]})
         row,detail=gap(a,b,'v2',sched)
@@ -22,17 +22,20 @@ class DispatchTest(unittest.TestCase):
 
     def test_v3_additive(self):
         a=req(start=10,irq=100,resume=130,unlock_begin=150,
-              release_begin=155,release_end=170,publish=175)
-        b=req(enqueue=(50,22),dequeue=180,lock_begin=182,acquired=185,start=200)
+              publish=155,release_begin=(190,22),release_end=(230,22))
+        b=req(enqueue=(50,22),dequeue=180,lock_begin=182,acquired=185,start=200,irq=300)
         sched=Scheduler({11:[(20,False,2),(120,True,0)]},{11:[110]})
         row,detail=gap(a,b,'v3d1',sched)
         self.assertTrue(row['detailed'])
         self.assertEqual(list(detail['segments_ns']),list(V3_STAGES))
+        self.assertEqual(row['release_ns'],40)
+        self.assertEqual(row['release_overlap_next_dma_ns'],30)
+        self.assertNotIn('release',detail['segments_ns'])
         self.assertEqual(sum(detail['segments_ns'].values()),100)
 
     def test_no_fabricated_wakeup(self):
-        a=req(start=10,irq=100,resume=130,unlock_begin=150)
-        b=req(lock_begin=(50,22),acquired=(185,22),start=(200,22))
+        a=req(start=10,irq=100,resume=130,unlock_begin=150,release_begin=151,release_end=170)
+        b=req(lock_begin=(50,22),acquired=(185,22),start=(200,22),irq=(300,22))
         sched=Scheduler({11:[(20,False,2),(120,True,0)]},{11:[90]})
         row,detail=gap(a,b,'v2',sched)
         self.assertTrue(row['eligible'])

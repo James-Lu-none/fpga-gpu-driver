@@ -211,6 +211,15 @@ static int copyout_test(void)
     *readonly = (struct fpgagpu_dma_wait){.request_id = 77, .timeout_ms = 30000};
     REQUIRE(!mprotect(readonly, page, PROT_READ));
     REQUIRE(ioctl(fd, FPGAGPU_IOC_DMA_WAIT, readonly) == -1 && errno == EFAULT);
+    /* A failed copyout must leave the result retryable, without retaining DMA pins. */
+    {
+        FILE *f = fopen("/sys/class/fpgagpu_class/fpgagpu0/dma_stats", "r");
+        char stats[2048];
+        REQUIRE(f != NULL);
+        int ok = fgets(stats, sizeof(stats), f) != NULL;
+        fclose(f);
+        REQUIRE(ok && strstr(stats, "live_requests=0 ") && strstr(stats, "async_jobs=1 "));
+    }
     REQUIRE(!wait_result(fd, 77, 30000, &status) && !status);
     REQUIRE(wait_result(fd, 77, 0, &status) == -ENOENT);
     REQUIRE(!check_idle());
