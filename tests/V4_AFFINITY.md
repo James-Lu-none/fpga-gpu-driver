@@ -29,3 +29,6 @@ The plan includes cpuidle exit latency and target residency. Package RAPL
 energy and average power are per phase, with power calculated from the actual
 counter snapshot interval. Report median energy, power, and energy-delay
 product, plus per-tested-CPU idle residency. Not whole-system/FPGA energy.
+
+## Matched overview
+Use --overview for five rotated V1/V2/V3/V4/V4+5 us arms. The test branch makes dma_coarse_locking writable to switch only between quiescent phases, retaining persistent buffers. V1 reproduces the coarse lock scope, not the historical driver binary. Marker-only trace validates all requests and measures consecutive start minus previous IRQ; no scheduler trace or pinned-page profiling. The outer runner restores coarse lock and affinity. Keep this writable diagnostic knob on the test branch.

@@ -47,7 +47,8 @@ MODULE_PARM_DESC(dma_channel_limit, "Usable channels per direction (1 or 2); har
 
 /* Experimental sync-only ablation; private request ownership stays identical. */
 static bool dma_coarse_locking;
-module_param(dma_coarse_locking, bool, 0444);
+/* Test branch: change only between quiescent benchmark phases. */
+module_param(dma_coarse_locking, bool, 0644);
 MODULE_PARM_DESC(dma_coarse_locking, "Hold per-engine mutex across sync prepare/execute/release");
 
 /* Experimental sync ablation: isolate release overlap without serializing prepare. */
@@ -659,7 +660,7 @@ int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
 	u64 trace_id;
 	int ret;
 
-	if (!dma_coarse_locking) {
+	if (!READ_ONCE(dma_coarse_locking)) {
 		ret = fpgagpu_dma_prepare(ctx, param, false, &req);
 		if (ret)
 			return ret;

@@ -120,7 +120,7 @@ def main():
             for position, variant in enumerate(order, 1):
                 placement=variant if plan else None
                 if plan:
-                    variant='v3d1'
+                    variant='v2' if placement in ('v1','v2') else 'v3d1'
                 shapes = [pagemap_shape(item['pid'], item['buffer_addr'], item['bytes'])
                           for item in ready]
                 combined_hash = hashlib.sha256(''.join(

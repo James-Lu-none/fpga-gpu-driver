@@ -1,0 +1,8 @@
+// Marker-only tracing: no scheduler, idle, or IPI events.
+// Retain full lifecycle and CPU context for exact adjacent request gaps.
+kprobe:fpgagpu_dispatch_mark
+{
+    @marks=count();
+    printf("M %llu %llu %llu %llu %llu %llu\n", nsecs,
+           (uint64)arg0,(uint64)arg1,(uint64)arg2,(uint64)tid,(uint64)cpu);
+}

@@ -243,7 +243,10 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--pci',required=True)
     p.add_argument('--qos-sweep',action='store_true',help='Fix local worker CPU and sweep 100,50,25,10,5,1,0 us versus default')
+    p.add_argument('--overview',action='store_true',help='Matched V1 through V4 + QoS 5 us; marker-only dispatch gaps')
     args=p.parse_args()
+    if args.overview and args.qos_sweep:
+        p.error('Choose one experiment')
     root=args.output.resolve()
     root.mkdir(parents=True)
     here=Path(__file__).resolve().parent
@@ -287,6 +290,19 @@ def main():
         plan.update(arms=arms,qos_targets_us=targets,default_effective_qos_us=read_effective_qos())
         if plan['default_effective_qos_us']<=max(x for x in targets.values() if x is not None):
             raise RuntimeError('Existing CPU latency QoS restriction confounds the sweep')
+    if args.overview:
+        if not os.access('/dev/cpu_dma_latency',os.R_OK|os.W_OK):
+            raise RuntimeError('CPU latency QoS device is unavailable')
+        targets={'v1':None,'v2':None,'default':None,'same':None,'same_qos_5':5}
+        arms=list(targets)
+        plan.update(overview=True,arms=arms,qos_targets_us=targets,
+                    default_effective_qos_us=read_effective_qos())
+        if plan['default_effective_qos_us']<=5:
+            raise RuntimeError('Existing latency restriction confounds the comparison')
+    coarse=Path('/sys/module/fpgagpu_driver/parameters/dma_coarse_locking')
+    original_coarse=coarse.read_text()
+    if args.overview and original_coarse.strip()!='N':
+        raise RuntimeError('Overview requires starting in reduced-lock mode')
     states={}
     for state in sorted(Path('/sys/devices/system/cpu').glob('cpu[0-9]*/cpuidle/state*')):
         fields={}
@@ -312,6 +328,14 @@ def main():
         expected=len(arms)**2*16*256+16*32
         execute(cmd+[str(root/'baseline')],root,'baseline',expected)
         script=root/'affinity.bt'
+        if args.overview:
+            from dma_overview_report import analyze_overview
+            script.write_text((here/'dma_overview.bt').read_text())
+            execute([bpf,'-q','-o',str(root/'events.txt'),str(script),'-c',
+                     shlex.join(cmd+[str(root/'traced'),'--dispatch-trace'])],
+                    root,'traced',expected,dict(os.environ,BPFTRACE_PERF_RB_PAGES='512'))
+            analyze_overview(root,plan)
+            return
         source=(here/'dma_dispatch.bt').read_text()
         # No V2 in this experiment; omit mutex scheduler probes to reduce observer effect.
         start=source.index('// Linux 6.8 mutex slow path')
@@ -331,6 +355,14 @@ def main():
         analyze(root,plan)
     finally:
         # Restore system settings even if the experiment fails.
+        try:
+            if args.overview:
+                coarse.write_text(original_coarse)
+        finally:
+            restore_placement(wq,original_mask,original_strict,affinity,original_irq,active)
+
+
+def restore_placement(wq,original_mask,original_strict,affinity,original_irq,active):
         try:
             (wq/'cpumask').write_text(original_mask+'\n')
             (wq/'affinity_strict').write_text(original_strict+'\n')

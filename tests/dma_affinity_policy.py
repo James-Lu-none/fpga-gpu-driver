@@ -84,7 +84,18 @@ class Placement:
         p=self.plan
         if self.arm not in p['arms']:
             raise ValueError('Unknown placement arm')
-        if self.arm=='default':
+        if p.get('overview'):
+            # Helpers have returned from all ioctls before the next phase.
+            # Never switch the locking experiment with outstanding requests.
+            from dma_matrix_case import dma_stats
+            stats=dma_stats()
+            if any(stats[k] for k in ('live_requests','async_jobs','async_bytes')):
+                raise RuntimeError('Cannot switch coarse locking with live DMA')
+            coarse=Path('/sys/module/fpgagpu_driver/parameters/dma_coarse_locking')
+            coarse.write_text('1\n' if self.arm=='v1' else '0\n')
+            if coarse.read_text().strip()!=('Y' if self.arm=='v1' else 'N'):
+                raise RuntimeError('Coarse-lock setting readback mismatch')
+        if self.arm in ('default','v1','v2'):
             (self.wq/'cpumask').write_text(p['original_mask']+'\n')
             (self.wq/'affinity_strict').write_text(p['original_strict']+'\n')
         else:
