@@ -555,14 +555,13 @@ static int request_run(struct fpgagpu_dev *dev,
 }
 
 /* Must run in the submitting process, where host_vaddr belongs to current->mm. */
-int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
+static int fpgagpu_dma_prepare_with_id(struct fpgagpu_context *ctx,
 			const struct fpgagpu_dma_param *param, bool longterm,
-			struct fpgagpu_dma_request **result)
+			u64 trace_id, struct fpgagpu_dma_request **result)
 {
 	struct fpgagpu_dev *dev = ctx->dev;
 	const struct fpgagpu_dma_config *cfg;
 	struct fpgagpu_dma_request *req;
-	u64 trace_id;
 	int ret;
 
 	/* Subtraction-based bounds checks avoid wrapping address + size on overflow. */
@@ -574,7 +573,6 @@ int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
 	cfg = select_channel(ctx, param->direction);
 	if (!cfg)
 		return -EINVAL;
-	trace_id = fpgagpu_dispatch_new_id();
 	fpgagpu_dispatch_emit(DISPATCH_PREPARE_BEGIN, cfg->index, trace_id);
 	ret = request_prepare(dev, cfg, param, longterm, &req);
 	if (ret)
@@ -584,6 +582,14 @@ int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
 	fpgagpu_dispatch_request(DISPATCH_PREPARED, req);
 	*result = req;
 	return 0;
+}
+
+int fpgagpu_dma_prepare(struct fpgagpu_context *ctx,
+			const struct fpgagpu_dma_param *param, bool longterm,
+			struct fpgagpu_dma_request **result)
+{
+	return fpgagpu_dma_prepare_with_id(ctx, param, longterm,
+					    fpgagpu_dispatch_new_id(), result);
 }
 
 /* io_sem read side protects BARs; both synchronous callers and workers use this. */
@@ -650,6 +656,7 @@ int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
 	struct fpgagpu_dev *dev = ctx->dev;
 	const struct fpgagpu_dma_config *cfg;
 	struct fpgagpu_dma_request *req;
+	u64 trace_id;
 	int ret;
 
 	if (!dma_coarse_locking) {
@@ -678,15 +685,19 @@ int fpgagpu_dma_transfer(struct fpgagpu_context *ctx,
 	cfg = select_channel(ctx, param->direction);
 	if (!cfg)
 		return -EINVAL;
+	trace_id = fpgagpu_dispatch_new_id();
+	fpgagpu_dispatch_emit(DISPATCH_LOCK_BEGIN, cfg->index, trace_id);
 	ret = dma_engine_lock(dev, cfg);
 	if (ret)
 		return ret;
-	ret = fpgagpu_dma_prepare(ctx, param, false, &req);
+	fpgagpu_dispatch_emit(DISPATCH_LOCK_ACQUIRED, cfg->index, trace_id);
+	ret = fpgagpu_dma_prepare_with_id(ctx, param, false, trace_id, &req);
 	if (!ret) {
 		ret = dma_execute_locked(dev, req);
 		/* Active/quarantined requests must still retain their DMA resources. */
 		fpgagpu_dma_release(req);
 	}
+	fpgagpu_dispatch_emit(DISPATCH_UNLOCK_BEGIN, cfg->index, trace_id);
 	dma_engine_unlock(dev, cfg);
 	return ret;
 }

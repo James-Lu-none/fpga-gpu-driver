@@ -1,0 +1,168 @@
+// V3 same-worker dispatch-gap aggregation. No per-event output is emitted.
+// Stage lhist: 0..128 us in 0.5 us bins. Gap lhist: 0..512 us in 1 us bins.
+// Run only one variant per bpftrace invocation.
+
+BEGIN
+{
+    @enqueue[0] = 0; @next_gap[0] = 0; @active_gap[0] = 0;
+    @active_tid[0] = 0; @executor[0] = 0; @request_engine[0] = 0;
+    @request_executor[0] = 0; @tracked[0] = 0;
+    @b0[0] = 0; @b1[0] = 0; @b2[0] = 0; @b3[0] = 0; @b4[0] = 0;
+    @b5[0] = 0; @b6[0] = 0; @b7[0] = 0; @b8[0] = 0; @b9[0] = 0;
+    delete(@enqueue[0]); delete(@next_gap[0]); delete(@active_gap[0]);
+    delete(@active_tid[0]); delete(@executor[0]); delete(@request_engine[0]);
+    delete(@request_executor[0]); delete(@tracked[0]);
+    delete(@b0[0]); delete(@b1[0]); delete(@b2[0]); delete(@b3[0]); delete(@b4[0]);
+    delete(@b5[0]); delete(@b6[0]); delete(@b7[0]); delete(@b8[0]); delete(@b9[0]);
+}
+
+kprobe:fpgagpu_dispatch_mark
+/arg2 != 0/
+{
+    $stage = (int64)arg0;
+    $engine = (int64)arg1;
+    $id = (int64)arg2;
+    $now = (int64)nsecs;
+
+    // ENQUEUE: remember backlog eligibility before a gap exists.
+    if ($stage == 3) {
+        @enqueue[$id] = $now;
+    }
+
+    // DEQUEUE: V3's next request must already have been queued at A's IRQ
+    // and must be drained by the same worker.
+    if ($stage == 4) {
+        $gap = @active_gap[$engine];
+        if ($gap && @enqueue[$id] && @enqueue[$id] <= @b0[$gap] &&
+            (int64)tid == @executor[$gap]) {
+            @next_gap[$id] = $gap;
+            @b7[$gap] = $now;
+        }
+    }
+
+    if ($stage == 5 && @next_gap[$id]) {
+        @b8[@next_gap[$id]] = $now;
+    }
+
+    if ($stage == 6 && @next_gap[$id]) {
+        @b9[@next_gap[$id]] = $now;
+    }
+
+    // MMIO_START closes the previous gap, then establishes this request's
+    // executor identity for its later IRQ marker.
+    if ($stage == 8) {
+        $gap = @next_gap[$id];
+        if ($gap && @b1[$gap] && @b2[$gap] && @b3[$gap] &&
+            @b4[$gap] && @b5[$gap] && @b6[$gap] && @b7[$gap] &&
+            @b8[$gap] && @b9[$gap] && $now >= @b9[$gap]) {
+            $d1 = @b1[$gap] - @b0[$gap];
+            $d2 = @b2[$gap] - @b1[$gap];
+            $d3 = @b3[$gap] - @b2[$gap];
+            $d4 = @b4[$gap] - @b3[$gap];
+            $d5 = @b5[$gap] - @b4[$gap];
+            $d6 = @b6[$gap] - @b5[$gap];
+            $d7 = @b7[$gap] - @b6[$gap];
+            $d8 = @b8[$gap] - @b7[$gap];
+            $d9 = @b9[$gap] - @b8[$gap];
+            $d10 = $now - @b9[$gap];
+            @stage_ns[1] = lhist($d1, 0, 128000, 500);
+            @stage_ns[2] = lhist($d2, 0, 128000, 500);
+            @stage_ns[3] = lhist($d3, 0, 128000, 500);
+            @stage_ns[4] = lhist($d4, 0, 128000, 500);
+            @stage_ns[5] = lhist($d5, 0, 128000, 500);
+            @stage_ns[6] = lhist($d6, 0, 128000, 500);
+            @stage_ns[7] = lhist($d7, 0, 128000, 500);
+            @stage_ns[8] = lhist($d8, 0, 128000, 500);
+            @stage_ns[9] = lhist($d9, 0, 128000, 500);
+            @stage_ns[10] = lhist($d10, 0, 128000, 500);
+            @gap_ns = lhist($now - @b0[$gap], 0, 512000, 1000);
+            @complete = count();
+        } else if ($gap) {
+            @incomplete = count();
+        }
+
+        if ($gap) {
+            delete(@b0[$gap]); delete(@b1[$gap]); delete(@b2[$gap]);
+            delete(@b3[$gap]); delete(@b4[$gap]); delete(@b5[$gap]);
+            delete(@b6[$gap]); delete(@b7[$gap]); delete(@b8[$gap]);
+            delete(@b9[$gap]); delete(@next_gap[$id]);
+            delete(@active_tid[@executor[$gap]]); delete(@executor[$gap]);
+            delete(@active_gap[$engine]);
+        }
+        @request_engine[$id] = $engine + 1;
+        @request_executor[$id] = (int64)tid;
+        @tracked[(int64)tid] = 1;
+    }
+
+    // IRQ_SIGNAL starts a candidate gap. IRQ tid is intentionally ignored.
+    if ($stage == 7 && @request_engine[$id]) {
+        $old = @active_gap[$engine];
+        if ($old && $old != $id) {
+            @unresolved = count();
+            delete(@active_tid[@executor[$old]]); delete(@executor[$old]);
+            delete(@b0[$old]); delete(@b1[$old]); delete(@b2[$old]);
+            delete(@b3[$old]); delete(@b4[$old]); delete(@b5[$old]);
+            delete(@b6[$old]); delete(@b7[$old]); delete(@b8[$old]);
+            delete(@b9[$old]);
+        }
+        $exec = @request_executor[$id];
+        @active_gap[$engine] = $id;
+        @executor[$id] = $exec;
+        @active_tid[$exec] = $id;
+        @b0[$id] = $now;
+    }
+
+    if ($stage == 9 && @executor[$id] == (int64)tid) {
+        @b4[$id] = $now;
+    }
+
+    if ($stage == 10 && @executor[$id] == (int64)tid) {
+        @b5[$id] = $now;
+    }
+
+    if ($stage == 13 && @executor[$id] == (int64)tid) {
+        @b6[$id] = $now;
+    }
+
+    if ($stage == 12) {
+        delete(@enqueue[$id]);
+        delete(@request_engine[$id]);
+        delete(@request_executor[$id]);
+    }
+}
+
+tracepoint:sched:sched_waking
+/@active_tid[(int64)args->pid]/
+{
+    $gap = @active_tid[(int64)args->pid];
+    if (!@b1[$gap]) {
+        @b1[$gap] = (int64)nsecs;
+    }
+}
+
+tracepoint:sched:sched_wakeup
+/@active_tid[(int64)args->pid]/
+{
+    $gap = @active_tid[(int64)args->pid];
+    if (@b1[$gap] && !@b2[$gap]) {
+        @b2[$gap] = (int64)nsecs;
+    }
+}
+
+tracepoint:sched:sched_switch
+/@active_tid[(int64)args->next_pid]/
+{
+    $gap = @active_tid[(int64)args->next_pid];
+    if (@b2[$gap] && !@b3[$gap]) {
+        @b3[$gap] = (int64)nsecs;
+    }
+}
+
+END
+{
+    clear(@enqueue); clear(@next_gap); clear(@active_gap); clear(@active_tid);
+    clear(@executor); clear(@request_engine); clear(@request_executor);
+    clear(@tracked);
+    clear(@b0); clear(@b1); clear(@b2); clear(@b3); clear(@b4);
+    clear(@b5); clear(@b6); clear(@b7); clear(@b8); clear(@b9);
+}

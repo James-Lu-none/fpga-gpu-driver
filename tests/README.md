@@ -139,3 +139,52 @@ The pure host-side comparison parser tests can run without a board:
 ```sh
 python3 -m unittest discover -s tests -p test_compare_dma_benchmark.py
 ```
+
+## Kernel-aggregated DMA dispatch histograms
+
+`run_dma_dispatch_hist.py` measures one driver variant per invocation. Its
+bpftrace scripts keep timestamps and linear histograms in BPF maps; they do not
+emit per-event `printf` records. A stage sample is committed only when every
+boundary in the same IRQ-to-next-MMIO dispatch gap was observed, so every stage
+histogram uses the same complete-gap population.
+
+Stage histograms cover 0 through 128 us in 0.5 us buckets. This range is based
+on the existing representative dispatch data (individual stages up to about 57
+us) and leaves more than 2x headroom. Dispatch-gap histograms cover 0 through
+512 us in 1 us buckets. Both retain explicit overflow counts. The report uses
+bucket interpolation for median/p95/p99 and bucket midpoints for approximate
+mean and standard deviation.
+
+Build the process benchmark and load a one-channel, IRQ-driven driver first:
+
+```sh
+make -C tests benchmark_dma_process
+# V1 module: dma_channel_limit=1 dma_coarse_locking=1 dma_polling=0
+# V2/V3 module: dma_channel_limit=1 dma_coarse_locking=0 dma_polling=0
+```
+
+Run each variant separately. The examples repeat the complete benchmark four
+times inside one bpftrace session:
+
+```sh
+COMMON="--processes 16 --bytes 1048576 --total-bytes 4294967296 --mode h2c --depth 1 --warmup 16"
+
+sudo python3 tests/run_dma_dispatch_hist.py --variant v1 \
+  --output /tmp/dispatch-hist-v1 --repetitions 4 -- \
+  tests/benchmark_dma_process $COMMON
+
+sudo python3 tests/run_dma_dispatch_hist.py --variant v2 \
+  --output /tmp/dispatch-hist-v2 --repetitions 4 -- \
+  tests/benchmark_dma_process $COMMON
+
+sudo python3 tests/run_dma_dispatch_hist.py --variant v3 \
+  --output /tmp/dispatch-hist-v3 --repetitions 4 -- \
+  tests/benchmark_dma_process $COMMON --async
+```
+
+Each output directory contains `histograms.txt`, metadata, and
+`dispatch-stage-summary.{csv,json,md}`. V1 has 13 additive coarse-lock stages,
+V2 has the 9 cross-caller stages, and the current caller-release V3 has 10
+same-worker stages. The older pre-caller-release V3 diagram had 12 stages;
+those historical release boundaries are no longer part of the current worker
+dispatch path.
