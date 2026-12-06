@@ -1,5 +1,5 @@
 import unittest
-from dma_affinity_policy import cpulist, mask
+from dma_affinity_policy import cpulist, mask, qos_target
 from run_dma_affinity import validate_affinity_request
 
 
@@ -27,3 +27,10 @@ class AffinityPolicyTest(unittest.TestCase):
             validate_affinity_request(1,{k:v for k,v in missing.items() if k!='publish'}, {},20,9)
         with self.assertRaises(ValueError):
             validate_affinity_request(1,req,{1:(8,0)},20,9)
+
+    def test_qos_targets(self):
+        plan={'qos_targets_us':{'same':None,'same_qos_25':25,'same_qos_0':0}}
+        self.assertIsNone(qos_target(plan,'same'))
+        self.assertEqual(qos_target(plan,'same_qos_25'),25)
+        self.assertEqual(qos_target(plan,'same_qos_0'),0)
+        self.assertEqual(qos_target({},'remote_qos'),0)

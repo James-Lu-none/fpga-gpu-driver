@@ -14,7 +14,7 @@ import subprocess
 import sys
 import signal
 
-from dma_affinity_policy import cpulist
+from dma_affinity_policy import cpulist, read_effective_qos, qos_target
 from dma_matrix_case import dma_stats,check_stats
 from dma_dispatch_report import read_events, Scheduler, validate_request, gap, t, write_csv, describe
 from dma_wakeup_report import events,split
@@ -141,41 +141,90 @@ def analyze(root,plan):
                                 p99_us=sorted(r[key] for r in resolved)[(99*len(resolved)+99)//100-1]/1000))
     write_csv(root/'affinity-stage-summary.csv',summary)
     wall=[]
+    idle_rows=[]
+    phase_energy=[]
     for mode,group in [('baseline',base),('traced',trace)]:
         for arm in plan['arms']:
             rows=[r for r in group if r['placement']==arm]
             if len(rows)!=len(plan['arms']):
                 raise ValueError('Unbalanced placement arms')
             energies=[]
+            powers=[]
+            edps=[]
             host=[]
+            idle_values=defaultdict(list)
             for r in rows:
                 label=f"r{r['round']}-p{r['position']}-{arm}"
                 c=json.loads((root/mode/f'{label}.counters.json').read_text())
                 b,a=c['before'],c['after']
                 if b['policy']!=a['policy']:
                     raise ValueError('Frequency policy changed during phase')
+                target=qos_target(plan,arm)
+                if 'qos_targets_us' in plan:
+                    expected=plan['default_effective_qos_us'] if target is None else target
+                    if b['effective_qos_us']!=expected or a['effective_qos_us']!=expected:
+                        raise ValueError(f'{arm}: effective QoS changed during measured phase')
+                for key,state in b['idle'].items():
+                    if key in a['idle'] and key.split('/')[0] in (f"cpu{plan['irq_cpu']}",f"cpu{plan['remote_cpu']}"):
+                        end=a['idle'][key]
+                        if state['time_us'] is not None and end['time_us'] is not None:
+                            delta=end['time_us']-state['time_us']
+                            if delta<0:
+                                raise ValueError(f'Idle counter reset: {key}')
+                            idle_values[(key,state['name'])].append(delta/1e6)
                 # Host-wide non-idle CPU ticks; not DMA-attributed CPU time.
                 x,y=b['cpu_ticks']['cpu'],a['cpu_ticks']['cpu']
                 host.append(sum(y[i]-x[i] for i in (0,1,2,5,6,7))/os.sysconf('SC_CLK_TCK'))
                 packages=[k for k,v in b['rapl'].items() if v['name'].startswith('package') and k in a['rapl']]
                 if packages:
-                    energies.append(sum((a['rapl'][k]['energy_uj']-b['rapl'][k]['energy_uj'])%b['rapl'][k]['range_uj'] for k in packages)/1e6)
+                    energy=0.0
+                    power=0.0
+                    for k in packages:
+                        x,y=b['rapl'][k],a['rapl'][k]
+                        joules=(y['energy_uj']-x['energy_uj'])%x['range_uj']/1e6
+                        seconds=(y['timestamp_ns']-x['timestamp_ns'])/1e9
+                        if seconds<=0:
+                            raise ValueError('Invalid RAPL snapshot interval')
+                        energy+=joules
+                        power+=joules/seconds
+                    energies.append(energy)
+                    powers.append(power)
+                    edps.append(energy*float(r['wall_ms'])/1000)
+                    phase_energy.append(dict(mode=mode,placement=arm,round=r['round'],position=r['position'],
+                        requested_qos_us=target,effective_qos_us=b['effective_qos_us'],
+                        wall_ms=float(r['wall_ms']),package_energy_j=energy,package_mean_power_w=power,
+                        edp_j_s=edps[-1]))
+                elif 'qos_targets_us' in plan:
+                    raise ValueError('QoS sweep requires readable RAPL package counters')
+            for (key,name),vals in sorted(idle_values.items()):
+                idle_rows.append(dict(mode=mode,placement=arm,requested_qos_us=qos_target(plan,arm),
+                                      cpu_state=key,state_name=name,n=len(vals),median_residency_s=statistics.median(vals)))
             wall.append(dict(mode=mode,placement=arm,n=len(rows),
                 wall_ms=statistics.median(float(r['wall_ms']) for r in rows),
                 caller_cpu_s=statistics.median(float(r['caller_cpu_s']) for r in rows),
                 host_nonidle_cpu_s=statistics.median(host),
                 package_energy_j=statistics.median(energies) if len(energies)==len(rows) else '',
+                package_mean_power_w=statistics.median(powers) if len(powers)==len(rows) else '',
+                edp_j_s=statistics.median(edps) if len(edps)==len(rows) else '',
+                requested_qos_us=qos_target(plan,arm),
                 cycles_op=statistics.median(float(r['cycles_op']) for r in rows)))
     write_csv(root/'affinity-wall-summary.csv',wall)
+    if phase_energy:
+        write_csv(root/'affinity-phase-energy.csv',phase_energy)
+    if idle_rows:
+        write_csv(root/'affinity-idle-summary.csv',idle_rows)
     lines=['# V4 IRQ-aware DMA placement','',
            'Same 16 persistent callers, 1 MiB H2C, 256 requests/caller, D1, single H2C engine. All arms use async V3 execution; default retains original unbound workqueue mask. IRQ fixed for all arms; callers excluded from the two tested CPUs. Rotated order, same buffers within each mode.',
-           'PM QoS arms request 0 us CPU DMA latency through a phase-scoped fd; this is system-wide, not a per-CPU setting.',
+           'PM QoS sweep: IRQ and worker share one CPU; only the system-wide latency constraint varies.' if 'qos_targets_us' in plan else 'PM QoS arms request 0 us CPU DMA latency through a phase-scoped fd; this is system-wide, not a per-CPU setting.',
+           'Mean package power is computed for each RAPL snapshot interval, then summarized by median. EDP is per-phase package energy times wall time.',
            'CPU time: caller sum and host-wide non-idle CPU, not DMA-attributed total. RAPL package energy if readable, not board energy.',
-           '', '| Mode | Placement | Wall ms | Caller CPU s | Host CPU s | Package J | RUN cycles/op |',
-           '|---|---|---:|---:|---:|---:|---:|']
+           '', '| Mode | Placement | Wall ms | Caller CPU s | Host CPU s | Package J | Mean W | EDP J s | RUN cycles/op |',
+           '|---|---|---:|---:|---:|---:|---:|---:|---:|']
     for r in wall:
         energy=f"{r['package_energy_j']:.3f}" if r['package_energy_j']!='' else 'N/A'
-        lines.append(f"| {r['mode']} | {r['placement']} | {r['wall_ms']:.3f} | {r['caller_cpu_s']:.3f} | {r['host_nonidle_cpu_s']:.3f} | {energy} | {r['cycles_op']:.3f} |")
+        power=f"{r['package_mean_power_w']:.3f}" if r['package_mean_power_w']!='' else 'N/A'
+        edp=f"{r['edp_j_s']:.3f}" if r['edp_j_s']!='' else 'N/A'
+        lines.append(f"| {r['mode']} | {r['placement']} | {r['wall_ms']:.3f} | {r['caller_cpu_s']:.3f} | {r['host_nonidle_cpu_s']:.3f} | {energy} | {power} | {edp} | {r['cycles_op']:.3f} |")
     lines+=['','## Trace coverage','','| Placement | IRQ missing / requests | Excluded adjacent pairs | Resolved / all adjacent pairs |','|---|---:|---:|---:|']
     for arm in plan['arms']:
         c=[x for x in coverage if x['placement']==arm]
@@ -193,6 +242,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--pci',required=True)
+    p.add_argument('--qos-sweep',action='store_true',help='Fix local worker CPU and sweep 100,50,25,10,5,1,0 us versus default')
     args=p.parse_args()
     root=args.output.resolve()
     root.mkdir(parents=True)
@@ -229,6 +279,23 @@ def main():
     plan=dict(arms=arms,irq_cpu=local,remote_cpu=remote,caller_cpus=callers,wq=str(wq),
               original_mask=original_mask,original_strict=original_strict,effective_irq=str(effective),
               original_irq=original_irq,pci=args.pci,irq=irq.name)
+    if args.qos_sweep:
+        if not os.access('/dev/cpu_dma_latency',os.R_OK|os.W_OK):
+            raise RuntimeError('CPU latency QoS device is unavailable')
+        targets={'same':None,**{f'same_qos_{us}':us for us in (100,50,25,10,5,1,0)}}
+        arms=list(targets)
+        plan.update(arms=arms,qos_targets_us=targets,default_effective_qos_us=read_effective_qos())
+        if plan['default_effective_qos_us']<=max(x for x in targets.values() if x is not None):
+            raise RuntimeError('Existing CPU latency QoS restriction confounds the sweep')
+    states={}
+    for state in sorted(Path('/sys/devices/system/cpu').glob('cpu[0-9]*/cpuidle/state*')):
+        fields={}
+        for key in ('name','desc','latency','residency','disable'):
+            path=state/key
+            if path.exists():
+                fields[key]=path.read_text().strip()
+        states[str(state.relative_to('/sys/devices/system/cpu'))]=fields
+    plan['cpuidle_states']=states
     (root/'plan.json').write_text(json.dumps(plan,indent=2)+'\n')
     bpf=shutil.which('bpftrace')
     if not bpf:

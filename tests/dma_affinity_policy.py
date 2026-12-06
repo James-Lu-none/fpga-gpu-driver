@@ -24,6 +24,22 @@ def mask(cpu):
     return ','.join(f'{x:08x}' for x in reversed(words))
 
 
+def read_effective_qos():
+    # A fresh fd has a default request and returns the aggregate constraint,
+    # not just this process's requested value.
+    with open('/dev/cpu_dma_latency','rb',buffering=0) as stream:
+        value=stream.read(4)
+    if len(value)!=4:
+        raise RuntimeError('Short CPU latency QoS read')
+    return struct.unpack('i',value)[0]
+
+
+def qos_target(plan,arm):
+    if 'qos_targets_us' in plan:
+        return plan['qos_targets_us'][arm]
+    return 0 if arm.endswith('_qos') else None
+
+
 def counters(pids):
     ticks=0
     for pid in pids:
@@ -35,9 +51,11 @@ def counters(pids):
     rapl={}
     for path in Path('/sys/class/powercap').glob('intel-rapl:*'):
         try:
+            begin=time.monotonic_ns()
             rapl[path.name]=dict(name=(path/'name').read_text().strip(),
                 energy_uj=int((path/'energy_uj').read_text()),
-                range_uj=int((path/'max_energy_range_uj').read_text()))
+                range_uj=int((path/'max_energy_range_uj').read_text()),
+                timestamp_ns=(begin+time.monotonic_ns())//2)
         except OSError:
             continue
     # Host-wide per-CPU IPI counters; do not treat these as DMA attribution.
@@ -51,7 +69,8 @@ def counters(pids):
             if len(fields)>=ncpu and all(x.isdigit() for x in fields[:ncpu]):
                 ipi[key.strip()]=[int(x) for x in fields[:ncpu]]
     return dict(caller_ticks=ticks,cpu_ticks=cpu,idle=idle_snapshot(),rapl=rapl,
-                ipi_counts=ipi,policy=policy_settings())
+                ipi_counts=ipi,policy=policy_settings(),
+                effective_qos_us=read_effective_qos() if os.access('/dev/cpu_dma_latency',os.R_OK) else None)
 
 
 class Placement:
@@ -76,9 +95,14 @@ class Placement:
             if observed!=1<<cpu or (self.wq/'affinity_strict').read_text().strip()!='1':
                 raise RuntimeError('Workqueue mask/strict readback mismatch')
         try:
-            if self.arm.endswith('_qos'):
+            target=qos_target(p,self.arm)
+            if target is not None:
                 self.qos=open('/dev/cpu_dma_latency','wb',buffering=0)
-                self.qos.write(struct.pack('i',0))
+                self.qos.write(struct.pack('i',target))
+            if 'qos_targets_us' in p:
+                expected=p['default_effective_qos_us'] if target is None else target
+                if read_effective_qos()!=expected:
+                    raise RuntimeError(f'{self.arm}: effective QoS differs from requested control')
             time.sleep(0.1)  # previous phase has no outstanding DMA requests
             if cpulist(Path(p['effective_irq']).read_text())!={p['irq_cpu']}:
                 raise RuntimeError('IRQ effective affinity changed')

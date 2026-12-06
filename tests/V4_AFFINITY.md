@@ -19,3 +19,13 @@ placements use identical physical buffers. CPU time and package energy are
 reported separately from software dispatch latency. No acceleration is presumed.
 
 Primary latency tracing does not emit per-idle-transition or per-IPI events. Phase snapshots retain idle residency, IPI counters and RAPL. Missing IRQ-only records are explicitly reported (maximum 0.5% per phase), affected adjacent pairs are excluded without bridging, and >=99% of original adjacent pairs must resolve per arm. All other lifecycle and hardware count checks remain strict.
+
+## QoS sweep
+Run run_dma_affinity.py with --qos-sweep to fix IRQ and worker on the same CPU
+for all eight arms: default, 100, 50, 25, 10, 5, 1, 0 us. One full rotation
+per arm in each of untraced and traced modes (8 repetitions per arm).
+The aggregate CPU latency constraint is read back before and after each phase.
+The plan includes cpuidle exit latency and target residency. Package RAPL
+energy and average power are per phase, with power calculated from the actual
+counter snapshot interval. Report median energy, power, and energy-delay
+product, plus per-tested-CPU idle residency. Not whole-system/FPGA energy.
