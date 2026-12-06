@@ -1,0 +1,83 @@
+"""Workqueue placement controls for a quiescent single-device experiment."""
+import json
+import os
+from pathlib import Path
+import struct
+import time
+from dma_diagnostics import idle_snapshot, policy_settings
+
+
+def cpulist(value):
+    result=set()
+    for item in value.strip().split(','):
+        if not item:
+            continue
+        limits=item.split('-')
+        result.update(range(int(limits[0]),int(limits[-1])+1))
+    return result
+
+
+def mask(cpu):
+    # Linux cpumask sysfs uses comma-separated 32-bit hexadecimal words.
+    words=[0]*(cpu//32+1)
+    words[cpu//32]=1<<(cpu%32)
+    return ','.join(f'{x:08x}' for x in reversed(words))
+
+
+def counters(pids):
+    ticks=0
+    for pid in pids:
+        fields=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+        ticks+=int(fields[11])+int(fields[12])  # utime/stime, fields 14/15
+    cpu={line.split()[0]:[int(x) for x in line.split()[1:]]
+         for line in Path('/proc/stat').read_text().splitlines()
+         if line.startswith('cpu')}
+    rapl={}
+    for path in Path('/sys/class/powercap').glob('intel-rapl:*'):
+        try:
+            rapl[path.name]=dict(name=(path/'name').read_text().strip(),
+                energy_uj=int((path/'energy_uj').read_text()),
+                range_uj=int((path/'max_energy_range_uj').read_text()))
+        except OSError:
+            continue
+    return dict(caller_ticks=ticks,cpu_ticks=cpu,idle=idle_snapshot(),rapl=rapl,
+                policy=policy_settings())
+
+
+class Placement:
+    def __init__(self,plan,arm):
+        self.plan=plan
+        self.arm=arm
+        self.wq=Path(plan['wq'])
+        self.qos=None
+
+    def __enter__(self):
+        p=self.plan
+        if self.arm not in p['arms']:
+            raise ValueError('Unknown placement arm')
+        if self.arm=='default':
+            (self.wq/'cpumask').write_text(p['original_mask']+'\n')
+            (self.wq/'affinity_strict').write_text(p['original_strict']+'\n')
+        else:
+            cpu=p['irq_cpu'] if self.arm.startswith('same') else p['remote_cpu']
+            (self.wq/'cpumask').write_text(mask(cpu)+'\n')
+            (self.wq/'affinity_strict').write_text('1\n')
+            observed=int((self.wq/'cpumask').read_text().replace(',',''),16)
+            if observed!=1<<cpu or (self.wq/'affinity_strict').read_text().strip()!='1':
+                raise RuntimeError('Workqueue mask/strict readback mismatch')
+        try:
+            if self.arm.endswith('_qos'):
+                self.qos=open('/dev/cpu_dma_latency','wb',buffering=0)
+                self.qos.write(struct.pack('i',0))
+            time.sleep(0.1)  # previous phase has no outstanding DMA requests
+            if cpulist(Path(p['effective_irq']).read_text())!={p['irq_cpu']}:
+                raise RuntimeError('IRQ effective affinity changed')
+            return self
+        except BaseException:
+            self.__exit__(None,None,None)
+            raise
+
+    def __exit__(self,*exc):
+        if self.qos is not None:
+            self.qos.close()
+            self.qos=None

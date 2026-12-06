@@ -182,7 +182,7 @@ int fpgagpu_dma_queue_init(struct fpgagpu_dev *dev)
 
 	mutex_init(&dev->dma_queue_lock);
 	INIT_LIST_HEAD(&dev->dma_cleanup_list);
-	dev->dma_wq = alloc_workqueue("fpgagpu-%s", WQ_UNBOUND | WQ_MEM_RECLAIM,
+	dev->dma_wq = alloc_workqueue("fpgagpu-%s", WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_SYSFS,
 				    dev->dma_usable_channels[0] + dev->dma_usable_channels[1], pci_name(dev->pci_dev));
 	if (!dev->dma_wq)
 		return -ENOMEM;

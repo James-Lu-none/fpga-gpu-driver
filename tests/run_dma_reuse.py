@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 import statistics
 import struct
+from contextlib import nullcontext
 import subprocess
 import time
 from itertools import permutations
 
 from dma_matrix_case import stop_when_idle
 from dma_profile import SYSFS, parse_profile
+from dma_affinity_policy import Placement, counters
 
 
 def pagemap_shape(pid, address, size):
@@ -50,7 +52,11 @@ def main():
                         help='Compare v2, v2 release-under-lock, and v3')
     parser.add_argument('--worker-yield-ablation', action='store_true',
                         help='Compare v2, v3, and v3 forced to schedule after every job')
+    parser.add_argument('--affinity-plan', type=Path, help='V4: balanced V3/V4 affinity arms on identical persistent buffers')
     args = parser.parse_args()
+    plan = json.loads(args.affinity_plan.read_text()) if args.affinity_plan else None
+    if plan and (args.release_ablation or args.worker_yield_ablation or args.rounds != len(plan['arms'])):
+        raise ValueError('Affinity plan requires one rotation per arm and no other ablation')
     if args.rounds < 2 or not 1 <= args.processes <= 64:
         raise ValueError('Require at least two balanced rounds and 1..64 processes')
     if args.release_ablation and args.worker_yield_ablation:
@@ -77,6 +83,8 @@ def main():
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=stderr, text=True, bufsize=1)
         helpers.append((process, stderr))
+        if plan:
+            os.sched_setaffinity(process.pid, set(plan['caller_cpus']))
     active = False
     rows = []
     try:
@@ -91,7 +99,8 @@ def main():
         metadata = dict(ready=ready, initial_pagemap=initial_shape, processes=args.processes,
                         rounds=args.rounds, dispatch_trace=args.dispatch_trace, release_ablation=args.release_ablation,
                         worker_yield_ablation=args.worker_yield_ablation,
-                        order=('all six permutations of v2/v2locked/v3d1'
+                        affinity_plan=plan,
+                        order=('rotated affinity arms' if plan else 'all six permutations of v2/v2locked/v3d1'
                                if args.release_ablation else
                                'all six permutations of v2/v3d1/v3yield'
                                if args.worker_yield_ablation else
@@ -99,39 +108,53 @@ def main():
         (args.output / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
 
         for rnd in range(1, args.rounds + 1):
-            if args.release_ablation:
+            if plan:
+                arms=plan['arms']
+                order=arms[(rnd-1):]+arms[:(rnd-1)]
+            elif args.release_ablation:
                 order = tuple(permutations(('v2', 'v2locked', 'v3d1')))[(rnd - 1) % 6]
             elif args.worker_yield_ablation:
                 order = tuple(permutations(('v2', 'v3d1', 'v3yield')))[(rnd - 1) % 6]
             else:
                 order = ('v2', 'v3d1', 'v3d1', 'v2') if rnd % 2 else ('v3d1', 'v2', 'v2', 'v3d1')
             for position, variant in enumerate(order, 1):
+                placement=variant if plan else None
+                if plan:
+                    variant='v3d1'
                 shapes = [pagemap_shape(item['pid'], item['buffer_addr'], item['bytes'])
                           for item in ready]
                 combined_hash = hashlib.sha256(''.join(
                     shape['pagemap_sha256'] for shape in shapes).encode()).hexdigest()
                 release_locked.write_text('1\n' if variant == 'v2locked' else '0\n')
                 worker_yield.write_text('1\n' if variant == 'v3yield' else '0\n')
-                if args.dispatch_trace:
-                    trace_param.write_text('1\n')
-                control.write_text('1\n')
-                active = True
-                start = time.monotonic_ns()
-                for process, _ in helpers:
-                    process.stdin.write({'v2': 'S', 'v2locked': 'L', 'v3d1': 'A',
-                                         'v3yield': 'Y'}[variant] + '\n')
-                    process.stdin.flush()
-                results = [json.loads(process.stdout.readline()) for process, _ in helpers]
-                end = time.monotonic_ns()
-                if args.dispatch_trace:
-                    trace_param.write_text('0\n')
+                with Placement(plan,placement) if plan else nullcontext():
+                    before=counters([p.pid for p,_ in helpers]) if plan else None
+                    if args.dispatch_trace:
+                        trace_param.write_text('1\n')
+                    control.write_text('1\n')
+                    active = True
+                    start = time.monotonic_ns()
+                    for process, _ in helpers:
+                        process.stdin.write({'v2': 'S', 'v2locked': 'L', 'v3d1': 'A',
+                                             'v3yield': 'Y'}[variant] + '\n')
+                        process.stdin.flush()
+                    results = [json.loads(process.stdout.readline()) for process, _ in helpers]
+                    end = time.monotonic_ns()
+                    if args.dispatch_trace:
+                        trace_param.write_text('0\n')
+                    after=counters([p.pid for p,_ in helpers]) if plan else None
+                    if plan:
+                        stop_when_idle(control)
+                        active=False
                 if any(result.get('stage') != 'done' or result.get('variant') != variant or
                        result.get('error') for result in results):
                     raise ValueError(f'Invalid helper result: {results}')
                 stop_when_idle(control)
                 active = False
                 raw = (SYSFS / 'dma_profile').read_text()
-                label = f'r{rnd}-p{position}-{variant}'
+                label = f'r{rnd}-p{position}-{placement or variant}'
+                if plan:
+                    (args.output / f'{label}.counters.json').write_text(json.dumps(dict(before=before,after=after),indent=2)+'\n')
                 (args.output / f'{label}.profile').write_text(raw)
                 profile = parse_profile(raw, False)
                 engine = profile['engines']['h2c']
@@ -139,6 +162,8 @@ def main():
                 if profile.get('schema') != 3 or engine['n'] != operations:
                     raise ValueError('Wrong PMON/SG transfer count')
                 rows.append(dict(round=rnd, position=position, variant=variant,
+                                 placement=placement or '',
+                                 caller_cpu_s=(after['caller_ticks']-before['caller_ticks'])/os.sysconf('SC_CLK_TCK') if plan else '',
                                  start_ns=start, end_ns=end,
                                  operations=operations, wall_ms=(end - start) / 1e6,
                                  helper_wall_min_ms=min(result['wall_ns'] for result in results) / 1e6,
@@ -162,6 +187,8 @@ def main():
             process.stdin.flush()
         if any(process.wait(timeout=15) for process, _ in helpers):
             raise ValueError('Reuse helper failed')
+        if plan:
+            return  # Dedicated affinity report consumes phase CSV and raw counters.
         variants = (('v2', 'v2locked', 'v3d1') if args.release_ablation else
                     ('v2', 'v3d1', 'v3yield') if args.worker_yield_ablation else
                     ('v2', 'v3d1'))
