@@ -214,7 +214,8 @@ def analyze(root,plan):
     if idle_rows:
         write_csv(root/'affinity-idle-summary.csv',idle_rows)
     lines=['# V4 IRQ-aware DMA placement','',
-           'Same 16 persistent callers, 1 MiB H2C, 256 requests/caller, D1, single H2C engine. All arms use async V3 execution; default retains original unbound workqueue mask. IRQ fixed for all arms; callers excluded from the two tested CPUs. Rotated order, same buffers within each mode.',
+           'Same 16 persistent callers, 1 MiB H2C, 256 requests/caller, D1, single H2C engine. All arms use async V3 execution. IRQ fixed for all arms; callers excluded from the two tested CPUs. Rotated order, same buffers within each mode.',
+           'All sweep arms pin the worker to the IRQ CPU, including the no-QoS control.' if 'qos_targets_us' in plan else 'Default retains the original unbound worker mask.',
            'PM QoS sweep: IRQ and worker share one CPU; only the system-wide latency constraint varies.' if 'qos_targets_us' in plan else 'PM QoS arms request 0 us CPU DMA latency through a phase-scoped fd; this is system-wide, not a per-CPU setting.',
            'Mean package power is computed for each RAPL snapshot interval, then summarized by median. EDP is per-phase package energy times wall time.',
            'CPU time: caller sum and host-wide non-idle CPU, not DMA-attributed total. RAPL package energy if readable, not board energy.',
@@ -243,7 +244,10 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--pci',required=True)
     p.add_argument('--qos-sweep',action='store_true',help='Fix local worker CPU and sweep 100,50,25,10,5,1,0 us versus default')
+    p.add_argument('--qos-boundary-sweep',action='store_true',help='Test both sides of each platform idle exit-latency boundary plus default')
     args=p.parse_args()
+    if args.qos_sweep and args.qos_boundary_sweep:
+        p.error('Choose one QoS sweep')
     root=args.output.resolve()
     root.mkdir(parents=True)
     here=Path(__file__).resolve().parent
@@ -279,10 +283,21 @@ def main():
     plan=dict(arms=arms,irq_cpu=local,remote_cpu=remote,caller_cpus=callers,wq=str(wq),
               original_mask=original_mask,original_strict=original_strict,effective_irq=str(effective),
               original_irq=original_irq,pci=args.pci,irq=irq.name)
-    if args.qos_sweep:
+    if args.qos_sweep or args.qos_boundary_sweep:
         if not os.access('/dev/cpu_dma_latency',os.R_OK|os.W_OK):
             raise RuntimeError('CPU latency QoS device is unavailable')
-        targets={'same':None,**{f'same_qos_{us}':us for us in (100,50,25,10,5,1,0)}}
+        values=(100,50,25,10,5,1,0)
+        if args.qos_boundary_sweep:
+            idle=Path(f'/sys/devices/system/cpu/cpu{local}/cpuidle')
+            boundaries=sorted({int((state/'latency').read_text())
+                               for state in idle.glob('state*')
+                               if (state/'latency').is_file() and
+                               (not (state/'disable').exists() or (state/'disable').read_text().strip()=='0')})
+            if boundaries != [0,1,253,1048]:
+                raise RuntimeError(f'Unexpected enabled idle latency boundaries: {boundaries}')
+            values=tuple(sorted({0}|{v for b in boundaries if b>0 for v in (b-1,b)},reverse=True))
+            plan['idle_exit_latency_boundaries_us']=boundaries
+        targets={'same':None,**{f'same_qos_{us}':us for us in values}}
         arms=list(targets)
         plan.update(arms=arms,qos_targets_us=targets,default_effective_qos_us=read_effective_qos())
         if plan['default_effective_qos_us']<=max(x for x in targets.values() if x is not None):

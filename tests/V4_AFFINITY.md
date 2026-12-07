@@ -29,3 +29,6 @@ The plan includes cpuidle exit latency and target residency. Package RAPL
 energy and average power are per phase, with power calculated from the actual
 counter snapshot interval. Report median energy, power, and energy-delay
 product, plus per-tested-CPU idle residency. Not whole-system/FPGA energy.
+
+## Platform boundary sweep
+Use --qos-boundary-sweep for default, 1048, 1047, 253, 252, 1, and 0 us. The runner verifies the selected CPU's enabled idle exit latencies against [0, 1, 253, 1048] before running. Each of seven arms is measured seven times per mode in rotated order. No 5 us arm: it was measured in the previous sweep and shares C1 eligibility with 1 and 252 us. All arms use the same IRQ/worker CPU. Eligibility does not guarantee actual state selection; retain measured residency and energy counters.
