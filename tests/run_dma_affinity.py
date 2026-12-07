@@ -243,7 +243,7 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--pci',required=True)
     p.add_argument('--qos-sweep',action='store_true',help='Fix local worker CPU and sweep 100,50,25,10,5,1,0 us versus default')
-    p.add_argument('--overview',action='store_true',help='Matched V1 through V4 + QoS 5 us; marker-only dispatch gaps')
+    p.add_argument('--overview',action='store_true',help='Matched V1 through V4 + QoS 252 us; marker-only dispatch gaps')
     args=p.parse_args()
     if args.overview and args.qos_sweep:
         p.error('Choose one experiment')
@@ -293,11 +293,19 @@ def main():
     if args.overview:
         if not os.access('/dev/cpu_dma_latency',os.R_OK|os.W_OK):
             raise RuntimeError('CPU latency QoS device is unavailable')
-        targets={'v1':None,'v2':None,'default':None,'same':None,'same_qos_5':5}
+        idle=Path(f'/sys/devices/system/cpu/cpu{local}/cpuidle')
+        boundaries=sorted({int((state/'latency').read_text())
+                           for state in idle.glob('state*')
+                           if (state/'latency').is_file() and
+                           (not (state/'disable').exists() or (state/'disable').read_text().strip()=='0')})
+        if boundaries != [0,1,253,1048]:
+            raise RuntimeError(f'Unexpected enabled idle latency boundaries: {boundaries}')
+        plan['idle_exit_latency_boundaries_us']=boundaries
+        targets={'v1':None,'v2':None,'default':None,'same':None,'same_qos_252':252}
         arms=list(targets)
         plan.update(overview=True,arms=arms,qos_targets_us=targets,
                     default_effective_qos_us=read_effective_qos())
-        if plan['default_effective_qos_us']<=5:
+        if plan['default_effective_qos_us']<1048:
             raise RuntimeError('Existing latency restriction confounds the comparison')
     coarse=Path('/sys/module/fpgagpu_driver/parameters/dma_coarse_locking')
     original_coarse=coarse.read_text()

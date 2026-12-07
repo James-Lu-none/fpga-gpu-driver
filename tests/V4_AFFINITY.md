@@ -31,4 +31,6 @@ counter snapshot interval. Report median energy, power, and energy-delay
 product, plus per-tested-CPU idle residency. Not whole-system/FPGA energy.
 
 ## Matched overview
-Use --overview for five rotated V1/V2/V3/V4/V4+5 us arms. The test branch makes dma_coarse_locking writable to switch only between quiescent phases, retaining persistent buffers. V1 reproduces the coarse lock scope, not the historical driver binary. Marker-only trace validates all requests and measures consecutive start minus previous IRQ; no scheduler trace or pinned-page profiling. The outer runner restores coarse lock and affinity. Keep this writable diagnostic knob on the test branch.
+Use --overview for five rotated V1/V2/V3/V4/V4+252 us arms. The test branch makes dma_coarse_locking writable to switch only between quiescent phases, retaining persistent buffers. V1 reproduces the coarse lock scope, not the historical driver binary. Marker-only trace validates all requests and measures consecutive start minus previous IRQ; no scheduler trace or pinned-page profiling. The outer runner restores coarse lock and affinity. Keep this writable diagnostic knob on the test branch.
+
+The overview checks enabled idle exit latencies on the selected IRQ CPU and uses 252 us (one microsecond below C2 eligibility). The no-QoS control must permit C3. All other five-arm measurement and validation procedures remain unchanged.

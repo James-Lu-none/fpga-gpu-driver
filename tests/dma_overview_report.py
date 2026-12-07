@@ -157,7 +157,7 @@ def analyze_overview(root,plan):
     (root/'trace-coverage.json').write_text(json.dumps(dict(markers=marks,phases=coverage),indent=2)+'\n')
 
     summary=[]
-    lines=['# Five-arm DMA overview','','16 persistent callers, 1 MiB H2C, 256 requests/caller, single engine; 5 rotated phases per arm and mode. Fixed MSI IRQ CPU, same caller mask and page layout within each mode. V1 coarse locking emulates the original lock scope; V2 reduced sync lock; V3 default unbound worker; V4 local worker; V4+QoS local worker with 5 us system-wide constraint.',
+    lines=['# Five-arm DMA overview','','16 persistent callers, 1 MiB H2C, 256 requests/caller, single engine; 5 rotated phases per arm and mode. Fixed MSI IRQ CPU, same caller mask and page layout within each mode. V1 coarse locking emulates the original lock scope; V2 reduced sync lock; V3 default unbound worker; V4 local worker; V4+QoS local worker with 252 us system-wide constraint.',
            'Wall, caller CPU, package energy and mean power are medians of untraced phases. Gaps are exact software marker intervals from a separate marker-only traced run, all adjacent requests within each phase, not conditioned on backlog or scheduler state. No pinned-page remeasurement.',
            '', '| Arm | Wall s | Caller CPU s | Mean gap us | P99 gap us | Package J | Mean W | Pairs |',
            '|---|---:|---:|---:|---:|---:|---:|---:|']
